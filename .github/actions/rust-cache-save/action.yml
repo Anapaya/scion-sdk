@@ -2,7 +2,9 @@
 name: Rust Cache Save
 description: >
   Save the Rust toolchain and build artifact cache. Uses ./.github/actions/cache-save to select the
-  appropriate action based on the runner environment. Only runs on push events.
+  appropriate action based on the runner environment. Only runs on push events. On GitHub-hosted
+  Linux runners, it first removes the build artifacts that the job did not use since
+  rust-cache-restore ran, so that the cache does not grow with each save.
 
 inputs:
   workspace:
@@ -18,6 +20,15 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Remove unused build artifacts (Linux)
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted' && github.event_name == 'push' && inputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ inputs.workspace }}
+      run: |
+        target_dir=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+        du -sh "$target_dir"
+        cargo-sweep sweep --file .
+        du -sh "$target_dir"
     - name: Save cargo cache (Linux)
       if: runner.os == 'Linux' && github.event_name == 'push'
       uses: ./.github/actions/cache-save

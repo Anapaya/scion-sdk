@@ -2,7 +2,8 @@
 name: Rust Cache Restore
 description: >
   Restore the Rust toolchain and build artifact cache. Uses ./.github/actions/cache-restore to
-  select the appropriate action based on the runner environment.
+  select the appropriate action based on the runner environment. On GitHub-hosted Linux runners
+  for push events, it also records the build start for the prune step in rust-cache-save.
 
 inputs:
   workspace:
@@ -34,6 +35,14 @@ runs:
         restore-keys: |-
           ${{ runner.os }}-cargo-shear-1.3.2
           ${{ runner.os }}-cargo-shear-1.3.2-${{ hashFiles(format('{0}/rust-toolchain.toml', inputs.workspace)) }}
+    - name: Record the build start (Linux)
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted' && github.event_name == 'push'
+      shell: bash
+      # Run outside the checkout so that no rust-toolchain.toml applies.
+      working-directory: ${{ runner.temp }}
+      run: |
+        cargo install cargo-sweep --version 0.8.0 --locked --target-dir "$RUNNER_TEMP/cargo-sweep-target"
+        cargo-sweep sweep --stamp "$GITHUB_WORKSPACE/${{ inputs.workspace }}"
     - name: Restore cargo cache (Windows)
       if: runner.os == 'Windows'
       id: cargo-cache-windows
