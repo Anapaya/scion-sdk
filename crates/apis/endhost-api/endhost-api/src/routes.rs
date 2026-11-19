@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use axum::{extract::State, response::IntoResponse, routing::post};
-use axum_connect_rpc::extractor::ConnectRpc;
+use axum_connect_rpc::extractor::{ConnectRpc, ConnectRpcAny};
 use endhost_api_models::{SegmentsDiscovery, SegmentsError, UnderlayDiscovery};
 use endhost_api_protobuf::proto::scion::endhost::v1::{
     ListSegmentsRequest, ListSegmentsResponse, ListUnderlaysRequest, ListUnderlaysResponse,
@@ -42,14 +42,31 @@ pub fn nest_endhost_api(
     underlay_service: Arc<dyn UnderlayDiscovery>,
     path_service: Arc<dyn SegmentsDiscovery>,
 ) -> axum::Router {
+    let base_router = nest_underlay_api(base_router, underlay_service);
+    nest_segments_api(base_router, path_service)
+}
+
+/// Nests the underlay service routes into the provided `base_router`.
+///
+/// The underlay service accepts the protobuf and the JSON codec, so that a browser can call it.
+pub fn nest_underlay_api(
+    base_router: axum::Router,
+    underlay_service: Arc<dyn UnderlayDiscovery>,
+) -> axum::Router {
     let underlay_router = axum::Router::new()
         .route(LIST_UNDERLAYS, post(list_underlays_handler))
         .with_state(underlay_service);
-    let base_router = base_router.nest(
+    base_router.nest(
         &service_path(ENDHOST_API_V1, UNDERLAY_SERVICE),
         underlay_router,
-    );
+    )
+}
 
+/// Nests the segments service routes into the provided `base_router`.
+pub fn nest_segments_api(
+    base_router: axum::Router,
+    path_service: Arc<dyn SegmentsDiscovery>,
+) -> axum::Router {
     let segment_router = axum::Router::new()
         .route(LIST_SEGMENTS, post(list_segments_handler))
         .with_state(path_service);
@@ -61,14 +78,14 @@ pub fn nest_endhost_api(
 
 async fn list_underlays_handler(
     State(underlay_service): State<Arc<dyn UnderlayDiscovery>>,
-    ConnectRpc(request): ConnectRpc<ListUnderlaysRequest>,
-) -> ConnectRpc<ListUnderlaysResponse> {
-    tracing::info!(request = ?request, "list_underlays request");
+    request: ConnectRpcAny<ListUnderlaysRequest>,
+) -> ConnectRpcAny<ListUnderlaysResponse> {
+    tracing::info!(request = ?*request, "list_underlays request");
     let response: ListUnderlaysResponse = underlay_service
         .list_underlays(request.isd_as.map(IsdAsn::from).unwrap_or(IsdAsn::WILDCARD))
         .into();
     tracing::info!(response = ?response, "list_underlays response");
-    ConnectRpc(response)
+    request.reply(response)
 }
 
 // The error is an axum Response. We cannot make it smaller.
