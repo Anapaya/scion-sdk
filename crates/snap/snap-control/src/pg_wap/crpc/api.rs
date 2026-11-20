@@ -18,20 +18,28 @@
 //! with
 //! [`into_make_service_with_connect_info`](axum::Router::into_make_service_with_connect_info);
 //! without it the [`ConnectInfo`] extractor has nothing to read and every request fails.
+//!
+//! The sponsor of a grant comes from the SNAP token. So the router needs the auth middleware, which
+//! puts the token claims into the request extensions.
+//!
+//! If the middleware is missing, every `AuthorizeTargets` request fails.
 
 use std::{net::SocketAddr, sync::Arc, time::SystemTime};
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{ConnectInfo, State},
 };
 use axum_connect_rpc::{
     error::{CrpcError, CrpcErrorCode},
     extractor::ConnectRpcAny,
 };
+use snap_tokens::AnyClaims;
 
 use crate::{
-    pg_wap::crpc::model::{AuthorizeTargetsError, ControlServiceAPIHandler, ResolveDomainError},
+    pg_wap::crpc::model::{
+        AuthorizeTargetsError, ControlServiceAPIHandler, ResolveDomainError, Sponsor,
+    },
     proto::anapaya::wap::v1 as rpc,
 };
 
@@ -59,6 +67,7 @@ pub fn nest_crpc_api(router: Router, handler: Arc<dyn ControlServiceAPIHandler>)
 async fn authorize_targets_handler(
     State(handler): State<Arc<dyn ControlServiceAPIHandler>>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
+    Extension(claims): Extension<AnyClaims>,
     request: ConnectRpcAny<rpc::AuthorizeTargetsRequest>,
 ) -> Result<ConnectRpcAny<rpc::AuthorizeTargetsResponse>, CrpcError> {
     // One timestamp for the whole request, so everything it grants expires together.
@@ -71,23 +80,31 @@ async fn authorize_targets_handler(
         CrpcError::new(CrpcErrorCode::InvalidArgument, err.to_string())
     })?;
 
-    // The grant goes to the address the request came from, not to one the request could name.
-    match handler.authorize_targets(client.ip(), request, now) {
-        Ok(res) => Ok(ConnectRpcAny::from_parts(res.into(), codec)),
-        Err(e) => {
+    let sponsor = Sponsor::from_claims(&claims).map_err(|err| {
+        tracing::debug!(%client, "Rejecting an authorization request: {err}");
+        CrpcError::new(CrpcErrorCode::PermissionDenied, err.to_string())
+    })?;
+
+    let response = handler
+        .authorize_targets(client.ip(), sponsor, request, now)
+        .map_err(|e| {
             tracing::info!(%client, ?e, "Authorization request failed");
 
             let (code, msg) = match e {
                 AuthorizeTargetsError::InvalidRequest(msg) => (CrpcErrorCode::InvalidArgument, msg),
-                AuthorizeTargetsError::LimitReached(msg) => (CrpcErrorCode::PermissionDenied, msg),
+                AuthorizeTargetsError::LimitReached(msg)
+                | AuthorizeTargetsError::NotSponsored(msg) => {
+                    (CrpcErrorCode::PermissionDenied, msg)
+                }
                 AuthorizeTargetsError::Internal(_) => {
                     (CrpcErrorCode::Internal, "internal error".to_owned())
                 }
             };
 
-            Err(CrpcError::new(code, msg))
-        }
-    }
+            CrpcError::new(code, msg)
+        })?;
+
+    Ok(ConnectRpcAny::from_parts(response.into(), codec))
 }
 
 async fn resolve_domain_handler(
@@ -127,6 +144,7 @@ mod tests {
         http::{Request, Response, StatusCode, header},
     };
     use buffa::Message as _;
+    use snap_tokens::v1::WAP_SPONSOR_DSTS_CLAIM;
     use tower::ServiceExt as _;
 
     use super::*;
@@ -144,34 +162,54 @@ mod tests {
     /// The expiry the [`MockHandler`] hands out, as seconds since the UNIX epoch.
     const EXPIRY_SECS: u64 = 1_800;
 
-    /// Records the address and request it was called with and hands out a fixed grant, or fails.
+    /// Records the address, sponsor, and request it was called with, and hands out a fixed grant,
+    /// or fails with `error`.
     struct MockHandler {
-        request: Mutex<Option<(IpAddr, AuthorizeTargetsRequest)>>,
-        failing: bool,
+        request: Mutex<Option<(IpAddr, Sponsor, AuthorizeTargetsRequest)>>,
+        error: Option<fn() -> AuthorizeTargetsError>,
     }
 
     impl MockHandler {
         fn new() -> Arc<Self> {
-            Arc::new(Self {
-                request: Mutex::new(None),
-                failing: false,
-            })
+            Self::with_error(None)
         }
 
         fn failing() -> Arc<Self> {
+            Self::with_error(Some(|| {
+                AuthorizeTargetsError::Internal(anyhow::anyhow!("set to fail"))
+            }))
+        }
+
+        fn not_sponsoring() -> Arc<Self> {
+            Self::with_error(Some(|| {
+                AuthorizeTargetsError::NotSponsored("no sponsor".to_owned())
+            }))
+        }
+
+        fn with_error(error: Option<fn() -> AuthorizeTargetsError>) -> Arc<Self> {
             Arc::new(Self {
                 request: Mutex::new(None),
-                failing: true,
+                error,
             })
         }
 
         /// The address and request the handler was called with.
         fn request(&self) -> (IpAddr, AuthorizeTargetsRequest) {
-            self.request
-                .lock()
-                .unwrap()
-                .take()
-                .expect("the handler was called")
+            let (ip, _, request) = self.call().expect("the handler was called");
+
+            (ip, request)
+        }
+
+        /// The sponsor the handler was called with.
+        fn sponsor(&self) -> Sponsor {
+            let (_, sponsor, _) = self.call().expect("the handler was called");
+
+            sponsor
+        }
+
+        /// The arguments of the call, or `None` if nobody called the handler.
+        fn call(&self) -> Option<(IpAddr, Sponsor, AuthorizeTargetsRequest)> {
+            self.request.lock().unwrap().take()
         }
     }
 
@@ -180,15 +218,14 @@ mod tests {
         fn authorize_targets(
             &self,
             client_ip: IpAddr,
+            sponsor: Sponsor,
             request: AuthorizeTargetsRequest,
             _now: SystemTime,
         ) -> Result<AuthorizeTargetsResponse, AuthorizeTargetsError> {
-            *self.request.lock().unwrap() = Some((client_ip, request));
+            *self.request.lock().unwrap() = Some((client_ip, sponsor, request));
 
-            if self.failing {
-                return Err(AuthorizeTargetsError::Internal(anyhow::anyhow!(
-                    "set to fail"
-                )));
+            if let Some(error) = self.error {
+                return Err(error());
             }
 
             Ok(AuthorizeTargetsResponse {
@@ -232,16 +269,35 @@ mod tests {
         SocketAddr::new(client_ip(), 54321)
     }
 
-    /// Posts `request` to the `AuthorizeTargets` endpoint of a router serving `handler`.
+    /// Posts `request` to the `AuthorizeTargets` endpoint of a router serving `handler`, with the
+    /// [`sponsoring_claims`].
     async fn call(
         handler: Arc<MockHandler>,
         request: rpc::AuthorizeTargetsRequest,
     ) -> Response<Body> {
-        call_method(handler, AUTHORIZE_TARGETS, request.encode_to_vec()).await
+        call_with_claims(handler, request, Some(sponsoring_claims())).await
+    }
+
+    /// Posts `request` to the `AuthorizeTargets` endpoint of a router serving `handler`, with
+    /// `claims` as the claims of the SNAP token.
+    async fn call_with_claims(
+        handler: Arc<MockHandler>,
+        request: rpc::AuthorizeTargetsRequest,
+        claims: Option<AnyClaims>,
+    ) -> Response<Body> {
+        call_method(handler, AUTHORIZE_TARGETS, request.encode_to_vec(), claims).await
     }
 
     /// Posts the encoded `body` to the `method` endpoint of a router serving `handler`.
-    async fn call_method(handler: Arc<MockHandler>, method: &str, body: Vec<u8>) -> Response<Body> {
+    ///
+    /// If `claims` is `None`, the request has no SNAP token claims, as if the auth middleware were
+    /// missing.
+    async fn call_method(
+        handler: Arc<MockHandler>,
+        method: &str,
+        body: Vec<u8>,
+        claims: Option<AnyClaims>,
+    ) -> Response<Body> {
         let mut http_request = Request::builder()
             .method("POST")
             .uri(format!("{SERVICE_PATH}{method}"))
@@ -254,6 +310,11 @@ mod tests {
         http_request
             .extensions_mut()
             .insert(ConnectInfo(client_addr()));
+
+        // The auth middleware puts the claims of the checked SNAP token in place.
+        if let Some(claims) = claims {
+            http_request.extensions_mut().insert(claims);
+        }
 
         nest_crpc_api(Router::new(), handler)
             .oneshot(http_request)
@@ -290,6 +351,35 @@ mod tests {
             .into_iter()
             .collect(),
         }
+    }
+
+    /// The `pssid` of the claims in these tests.
+    const PSSID: &str = "AAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// The claims of a SNAP token that sponsors the customer domain of [`sni`].
+    fn sponsoring_claims() -> AnyClaims {
+        let dsts = serde_json::to_string(&[sni().customer_domain().as_str()]).unwrap();
+
+        claims_with_dsts(Some(dsts))
+    }
+
+    /// V1 claims with `dsts` as the string of the sponsor claim, or without the claim.
+    fn claims_with_dsts(dsts: Option<String>) -> AnyClaims {
+        let mut claims = serde_json::json!({
+            "ver": 1,
+            "iss": "ssr",
+            "aud": "snap",
+            "exp": 2_000_000_000,
+            "nbf": 1_000,
+            "iat": 1_000,
+            "jti": "jti",
+            "pssid": PSSID,
+        });
+        if let Some(dsts) = dsts {
+            claims[WAP_SPONSOR_DSTS_CLAIM] = dsts.into();
+        }
+
+        serde_json::from_value(claims).expect("valid V1 claims")
     }
 
     #[tokio::test]
@@ -360,12 +450,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn should_answer_not_sponsored_with_permission_denied() {
+        let error = call_expecting_error(
+            MockHandler::not_sponsoring(),
+            request_for_sni(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+
+        assert_eq!(error.code, CrpcErrorCode::PermissionDenied);
+        assert_eq!(error.message, "no sponsor");
+    }
+
+    #[tokio::test]
+    async fn should_pass_the_sponsor_of_the_token_to_the_handler() {
+        let handler = MockHandler::new();
+
+        let response = call(handler.clone(), request_for_sni()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        assert_eq!(
+            handler.sponsor(),
+            Sponsor {
+                pssid: PSSID.to_owned(),
+                targets: [CustomerDomain::from(sni().customer_domain())].into(),
+                valid_until: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn should_answer_permission_denied_and_not_call_the_handler_for_an_invalid_sponsor_claim()
+    {
+        // (case, the sponsor claim of the token)
+        let cases = [
+            ("no claim", None),
+            ("not JSON", Some("not json")),
+            ("no domain", Some("[]")),
+        ];
+
+        for (case, dsts) in cases {
+            let handler = MockHandler::new();
+            let claims = claims_with_dsts(dsts.map(str::to_owned));
+
+            let response = call_with_claims(handler.clone(), request_for_sni(), Some(claims)).await;
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+            let body = body_bytes(response).await;
+            let error: CrpcError = serde_json::from_slice(&body).expect("a connect RPC error body");
+            assert_eq!(error.code, CrpcErrorCode::PermissionDenied, "{case}");
+            assert!(handler.call().is_none(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_fail_the_request_if_the_auth_middleware_put_no_claims_in_place() {
+        let handler = MockHandler::new();
+
+        let response = call_with_claims(handler.clone(), request_for_sni(), None).await;
+
+        assert!(!response.status().is_success(), "{}", response.status());
+        assert!(handler.call().is_none());
+    }
+
     /// Posts a resolve request for `domain`.
     async fn call_resolve(domain: &str) -> Response<Body> {
         let request = rpc::ResolveDomainRequest {
             domain: domain.to_owned(),
         };
-        call_method(MockHandler::new(), RESOLVE_DOMAIN, request.encode_to_vec()).await
+        call_method(
+            MockHandler::new(),
+            RESOLVE_DOMAIN,
+            request.encode_to_vec(),
+            None,
+        )
+        .await
     }
 
     #[tokio::test]

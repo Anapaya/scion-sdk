@@ -15,7 +15,7 @@
 //! Fixtures shared by the tests of the individual primitives.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     sync::{
         Arc, Mutex,
@@ -37,7 +37,7 @@ use sciparse::{
 };
 
 use super::{
-    crpc::model::AuthSegments,
+    crpc::model::{AuthSegments, Sponsor},
     grants::{GrantManager, GrantManagerConfig, GrantedSegmentId},
     paths::PathManager,
     segments::{SegmentManager, SegmentManagerConfig, SegmentStoreId},
@@ -78,6 +78,15 @@ pub fn other_client_ip() -> IpAddr {
 /// A third client, for the cases where two clients already share something.
 pub fn stranger_ip() -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 3))
+}
+
+/// The sponsor of the grants that the fixtures hand out, with a token that outlives every test.
+pub fn sponsor() -> Sponsor {
+    Sponsor {
+        pssid: "pssid".to_owned(),
+        targets: BTreeSet::new(),
+        valid_until: at(u64::from(u32::MAX)),
+    }
 }
 
 pub fn core_ia() -> IsdAsn {
@@ -439,7 +448,7 @@ impl Fixture {
         );
     }
 
-    /// Grants `ip` access to `dst` over `segments`.
+    /// Grants `ip` access to `dst` over `segments`, sponsored by [`sponsor`].
     ///
     /// Panics if the grant does not fit.
     pub fn grant_for(
@@ -450,7 +459,12 @@ impl Fixture {
         now: SystemTime,
     ) {
         self.grant
-            .authorize(ip, BTreeMap::from([(dst.into(), segments)]), now)
+            .authorize(
+                ip,
+                &sponsor(),
+                BTreeMap::from([(dst.into(), segments)]),
+                now,
+            )
             .expect("the grant fits");
     }
 }

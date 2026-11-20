@@ -40,6 +40,9 @@
 //! - An IP never holds more than `max_targets_per_ip` target grants.
 //! - A target never holds more than `max_segments_per_target` segment grants.
 //! - A grant with a live [`SegmentGrantGuard`] or [`TargetGrantGuard`] is never evicted.
+//! - A target grant has one sponsor, the `pssid` that pays for its traffic. The `pssid` stays until
+//!   [`GrantManagerConfig::sponsor_lead_time`] before its SNAP token expires, or until the grant
+//!   expires.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
@@ -57,7 +60,7 @@ use serde_with::{DurationSeconds, serde_as};
 use tokio_util::sync::CancellationToken;
 
 use crate::pg_wap::{
-    crpc::model::AuthSegments,
+    crpc::model::{AuthSegments, Sponsor},
     sni::{CustomerDomain, CustomerDomainRef},
 };
 
@@ -94,6 +97,13 @@ pub struct GrantManagerConfig {
     /// Grants over the limit are evicted by [`GrantManager::authorize`].
     #[serde(default = "GrantManagerConfig::default_max_targets_per_ip")]
     pub max_targets_per_ip: usize,
+    /// The window before the SNAP token of a grant's sponsor expires.
+    ///
+    /// If a [`GrantManager::authorize`] call comes in this window, its sponsor replaces the old
+    /// one.
+    #[serde_as(as = "DurationSeconds<u64>")]
+    #[serde(default = "GrantManagerConfig::default_sponsor_lead_time")]
+    pub sponsor_lead_time: Duration,
 }
 
 impl GrantManagerConfig {
@@ -123,6 +133,10 @@ impl GrantManagerConfig {
 
     fn default_max_targets_per_ip() -> usize {
         50
+    }
+
+    fn default_sponsor_lead_time() -> Duration {
+        Duration::from_secs(60)
     }
 
     /// Validates the configuration, returning an error if it is invalid.
@@ -177,6 +191,7 @@ impl Default for GrantManagerConfig {
             max_segments_per_target: Self::default_max_segments_per_target(),
             max_targets_per_request: Self::default_max_targets_per_request(),
             max_targets_per_ip: Self::default_max_targets_per_ip(),
+            sponsor_lead_time: Self::default_sponsor_lead_time(),
         }
     }
 }
@@ -255,6 +270,15 @@ impl GrantManager {
     /// segment grants without a [`SegmentGrantGuard`]. Grants with the least time left are evicted
     /// first. Evicting a destination grant removes its segment grants as well.
     ///
+    /// `sponsor` becomes the sponsor of every new destination grant of the request.
+    ///
+    /// On an existing grant, `sponsor` replaces the old sponsor only in the
+    /// [`GrantManagerConfig::sponsor_lead_time`] before the token of the old sponsor expires. The
+    /// grant keeps its segment grants either way.
+    ///
+    /// If the existing grant has expired, `sponsor` always replaces the old sponsor, even if
+    /// [`clean`](Self::clean) has not removed the grant yet.
+    ///
     /// The request is rejected if eviction can not free enough room, or if it supplies too many
     /// destinations or segments at once. A rejection does not modify the state of the manager.
     ///
@@ -265,6 +289,7 @@ impl GrantManager {
     pub fn authorize(
         &self,
         ip: IpAddr,
+        sponsor: &Sponsor,
         destinations: BTreeMap<CustomerDomain, AuthSegments>,
         now: SystemTime,
     ) -> Result<SystemTime, AuthorizeError> {
@@ -349,9 +374,18 @@ impl GrantManager {
                 .auth_dsts
                 .entry(dst.clone())
                 .and_modify(|dst_auth| {
+                    // An expired grant that `clean` has not removed yet takes the new sponsor, as a
+                    // new grant does.
+                    let expired = !dst_auth.is_valid(now);
                     dst_auth.granted_until = dst_auth.granted_until.max(dst_granted_until);
+
+                    // Keep the old sponsor until shortly before its token expires, so that the
+                    // flows of the target keep one `pssid` and aggregate into few flow keys.
+                    if expired || now + self.0.config.sponsor_lead_time >= dst_auth.sponsor_until {
+                        dst_auth.set_sponsor(sponsor);
+                    }
                 })
-                .or_insert_with(|| DstAuthInfo::new(dst_granted_until));
+                .or_insert_with(|| DstAuthInfo::new(sponsor, dst_granted_until));
 
             // Evict grants
             for id in evictions {
@@ -387,8 +421,8 @@ impl GrantManager {
     /// Checks if the IP has a grant for the given SNI.
     ///
     /// Returns `None` if no valid grant exists.
-    /// Returns `DstGrant` with the segments currently granted for the given SNI if a valid
-    /// grant exists.
+    /// Returns `DstGrant` with the sponsor and the segments currently granted for the given SNI
+    /// if a valid grant exists.
     pub fn dst_grant(
         &self,
         ip: IpAddr,
@@ -405,7 +439,11 @@ impl GrantManager {
             return None;
         }
 
-        let mut granted_segments = DstGrant::default();
+        let mut granted_segments = DstGrant {
+            pssid: dst_auth.pssid.clone(),
+            core_segments: HashMap::new(),
+            non_core_segments: HashMap::new(),
+        };
 
         for (id, grant) in dst_auth.segment_grants.iter() {
             // Skip expired grants, they will be cleaned up later.
@@ -1157,6 +1195,10 @@ struct IpAuthInfo {
 
 /// A grant for one (IP, destination) pair.
 struct DstAuthInfo {
+    /// The sponsor that pays for the traffic of this grant.
+    pssid: String,
+    /// The expiry of the SNAP token that named the sponsor.
+    sponsor_until: SystemTime,
     segment_grants: HashMap<GrantedSegmentId, SegmentGrant>,
     granted_until: SystemTime,
     /// Cancelled when this grant is removed, either by [`GrantManager::clean`] or by eviction.
@@ -1166,13 +1208,20 @@ struct DstAuthInfo {
 }
 
 impl DstAuthInfo {
-    fn new(granted_until: SystemTime) -> Self {
+    fn new(sponsor: &Sponsor, granted_until: SystemTime) -> Self {
         Self {
+            pssid: sponsor.pssid.clone(),
+            sponsor_until: sponsor.valid_until,
             segment_grants: HashMap::new(),
             granted_until,
             expired: CancellationToken::new(),
             in_use: Arc::new(()),
         }
+    }
+
+    fn set_sponsor(&mut self, sponsor: &Sponsor) {
+        sponsor.pssid.clone_into(&mut self.pssid);
+        self.sponsor_until = sponsor.valid_until;
     }
 
     fn is_valid(&self, now: SystemTime) -> bool {
@@ -1274,14 +1323,19 @@ impl SegmentGrantGuard {
 
 // XXX: this should not copy the segments, just an iterator over the granted segments, but that
 // would require locking magic.
-/// A grany for one destination in [`GrantManager::dst_grant`].
-#[derive(Default)]
+/// A grant for one destination in [`GrantManager::dst_grant`].
 pub struct DstGrant {
+    pssid: String,
     core_segments: HashMap<SegmentFp, SignedPathSegment>,
     non_core_segments: HashMap<SegmentFp, SignedPathSegment>,
 }
 
 impl DstGrant {
+    /// The sponsor that pays for the traffic of this grant.
+    pub fn pssid(&self) -> &str {
+        &self.pssid
+    }
+
     /// Iterates over the granted core segments.
     pub fn iter_core_segments(&self) -> impl Iterator<Item = &SignedPathSegment> {
         self.core_segments.values()
@@ -1326,7 +1380,7 @@ mod tests {
     use crate::pg_wap::test_util::{
         Fixture, MockFetcher, at, client_ip, core_ia, core_segment, down_segment, granted_id,
         leaf_ia, nth_sni, nth_up_segment, other_client_ip, other_core_ia, other_leaf_ia, other_sni,
-        other_up_segment, secs_since_epoch, sni, up_segment,
+        other_up_segment, secs_since_epoch, sni, sponsor, up_segment,
     };
 
     #[test]
@@ -1499,6 +1553,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (
                         sni().customer_domain().into(),
@@ -1524,6 +1579,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(
                     other_sni().customer_domain().into(),
                     AuthSegments {
@@ -1721,6 +1777,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (
                         sni().customer_domain().into(),
@@ -1911,6 +1968,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(
                     sni().customer_domain().into(),
                     AuthSegments {
@@ -1957,6 +2015,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (
                         sni().customer_domain().into(),
@@ -2019,6 +2078,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(
                     sni().customer_domain().into(),
                     AuthSegments {
@@ -2063,6 +2123,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (
                         sni().customer_domain().into(),
@@ -2125,6 +2186,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(
                     sni().customer_domain().into(),
                     AuthSegments {
@@ -2345,6 +2407,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(nth_sni(1).customer_domain().into(), AuthSegments::default())]),
                 at(10),
             )
@@ -2376,6 +2439,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([(
                     nth_sni(2).customer_domain().into(),
                     AuthSegments {
@@ -2424,6 +2488,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (nth_sni(0).customer_domain().into(), AuthSegments::default()),
                     (nth_sni(1).customer_domain().into(), AuthSegments::default()),
@@ -2460,6 +2525,7 @@ mod tests {
             .grant
             .authorize(
                 client_ip(),
+                &sponsor(),
                 BTreeMap::from([
                     (nth_sni(0).customer_domain().into(), AuthSegments::default()),
                     (nth_sni(1).customer_domain().into(), AuthSegments::default()),
@@ -2528,5 +2594,221 @@ mod tests {
             .expect("the other target is granted")
             .segment_ends(leaf_ia());
         assert!(without_segments.is_empty());
+    }
+
+    mod sponsor {
+        use super::*;
+
+        fn fixture() -> Fixture {
+            Fixture::new(MockFetcher::empty(), Duration::from_secs(100))
+        }
+
+        /// A sponsor `pssid` whose token expires at `valid_until`.
+        fn sponsor_until(pssid: &str, valid_until: u64) -> Sponsor {
+            Sponsor {
+                pssid: pssid.to_owned(),
+                targets: BTreeSet::new(),
+                valid_until: at(valid_until),
+            }
+        }
+
+        /// Grants the test client access to [`sni`] without segments, sponsored by `pssid` with a
+        /// token that expires at `valid_until`.
+        fn authorize(fixture: &Fixture, pssid: &str, valid_until: u64, now: u64) {
+            authorize_as(
+                fixture,
+                client_ip(),
+                sni().customer_domain(),
+                pssid,
+                valid_until,
+                now,
+            );
+        }
+
+        /// Grants `ip` access to `dst` without segments, sponsored by `pssid` with a token that
+        /// expires at `valid_until`.
+        fn authorize_as(
+            fixture: &Fixture,
+            ip: IpAddr,
+            dst: CustomerDomainRef<'_>,
+            pssid: &str,
+            valid_until: u64,
+            now: u64,
+        ) {
+            fixture
+                .grant
+                .authorize(
+                    ip,
+                    &sponsor_until(pssid, valid_until),
+                    BTreeMap::from([(dst.into(), AuthSegments::default())]),
+                    at(now),
+                )
+                .expect("the grant fits");
+        }
+
+        /// The `pssid` of the test client's grant on [`sni`] at `now`.
+        fn pssid(fixture: &Fixture, now: u64) -> String {
+            pssid_of(fixture, client_ip(), sni().customer_domain(), now)
+        }
+
+        /// The `pssid` of the grant of `ip` on `dst` at `now`.
+        fn pssid_of(fixture: &Fixture, ip: IpAddr, dst: CustomerDomainRef<'_>, now: u64) -> String {
+            fixture
+                .grant
+                .dst_grant(ip, dst, at(now))
+                .expect("the grant is valid")
+                .pssid()
+                .to_owned()
+        }
+
+        #[test]
+        fn should_report_the_pssid_of_the_sponsor_that_created_the_grant() {
+            let fixture = fixture();
+
+            authorize(&fixture, "a", 1_000, 0);
+
+            assert_eq!(pssid(&fixture, 0), "a");
+        }
+
+        #[test]
+        fn should_give_each_ip_and_target_pair_the_sponsor_of_its_own_call() {
+            let fixture = fixture();
+
+            authorize_as(
+                &fixture,
+                client_ip(),
+                sni().customer_domain(),
+                "a",
+                1_000,
+                0,
+            );
+            authorize_as(
+                &fixture,
+                client_ip(),
+                other_sni().customer_domain(),
+                "b",
+                1_000,
+                0,
+            );
+            authorize_as(
+                &fixture,
+                other_client_ip(),
+                sni().customer_domain(),
+                "c",
+                1_000,
+                0,
+            );
+
+            assert_eq!(
+                pssid_of(&fixture, client_ip(), sni().customer_domain(), 0),
+                "a"
+            );
+            assert_eq!(
+                pssid_of(&fixture, client_ip(), other_sni().customer_domain(), 0),
+                "b"
+            );
+            assert_eq!(
+                pssid_of(&fixture, other_client_ip(), sni().customer_domain(), 0),
+                "c"
+            );
+        }
+
+        #[test]
+        fn should_replace_the_sponsor_only_from_the_lead_time_or_after_the_grant_expires() {
+            let lead = Fixture::grant_config_defaults().sponsor_lead_time.as_secs();
+
+            // (expiry of the old token, time of the new call, sponsor after the call, case)
+            // The grant of `a` expires at 100, and no `clean` runs.
+            let cases = [
+                (1_000, 10, "a", "before lead keeps a"),
+                (80, 80 - lead - 1, "a", "1s before lead keeps a"),
+                (80, 80 - lead, "b", "lead start replaces a"),
+                (10, 50, "b", "expired token replaces a"),
+                (1_000, 150, "b", "expired grant replaces a"),
+            ];
+
+            for (valid_until, now, want, case) in cases {
+                let fixture = fixture();
+
+                authorize(&fixture, "a", valid_until, 0);
+                authorize(&fixture, "b", 2_000, now);
+
+                assert_eq!(pssid(&fixture, now), want, "{case}");
+            }
+        }
+
+        #[test]
+        fn should_start_the_window_from_the_expiry_of_the_replacing_token() {
+            let fixture = fixture();
+
+            authorize(&fixture, "a", 10, 0);
+            authorize(&fixture, "b", 1_000, 20);
+            authorize(&fixture, "c", 2_000, 30);
+
+            assert_eq!(pssid(&fixture, 30), "b");
+        }
+
+        #[test]
+        fn should_keep_the_segment_grants_of_a_target_if_its_sponsor_changes() {
+            let fixture = fixture();
+            let segment = up_segment(0);
+
+            fixture
+                .grant
+                .authorize(
+                    client_ip(),
+                    &sponsor_until("a", 10),
+                    BTreeMap::from([(
+                        sni().customer_domain().into(),
+                        AuthSegments {
+                            up_segments: vec![segment.clone()],
+                            ..AuthSegments::default()
+                        },
+                    )]),
+                    at(0),
+                )
+                .expect("the grant fits");
+            authorize(&fixture, "b", 1_000, 50);
+
+            assert_eq!(pssid(&fixture, 50), "b");
+            assert_eq!(
+                fixture.grant.segment_grant_expiry(
+                    client_ip(),
+                    sni().customer_domain(),
+                    &granted_id(&segment),
+                    at(50)
+                ),
+                Some(at(100))
+            );
+        }
+
+        #[test]
+        fn should_not_change_the_sponsor_if_the_manager_rejects_the_request() {
+            let fixture = capped_fixture(1);
+
+            authorize(&fixture, "a", 10, 0);
+
+            // The second target fails the plan, so the first one must not take the new sponsor.
+            fixture
+                .grant
+                .authorize(
+                    client_ip(),
+                    &sponsor_until("b", 1_000),
+                    BTreeMap::from([
+                        (sni().customer_domain().into(), AuthSegments::default()),
+                        (
+                            other_sni().customer_domain().into(),
+                            AuthSegments {
+                                up_segments: vec![nth_up_segment(0), nth_up_segment(1)],
+                                ..AuthSegments::default()
+                            },
+                        ),
+                    ]),
+                    at(50),
+                )
+                .expect_err("two segments never fit into one grant");
+
+            assert_eq!(pssid(&fixture, 50), "a");
+        }
     }
 }

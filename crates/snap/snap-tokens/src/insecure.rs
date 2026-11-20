@@ -21,7 +21,10 @@
 //! Insecure by construction: the key pair is a constant, published in this crate's source.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, Header};
 use scion_sdk_token_validator::validator::insecure_const_ed25519_signing_key;
+
+use crate::v1::SnapTokenClaims;
 
 /// The `kid` every token minted by this crate's test helpers carries, and the one
 /// [`jwks_document`] publishes the key under.
@@ -47,6 +50,17 @@ pub fn jwks_document() -> String {
         }]
     })
     .to_string()
+}
+
+/// Signs V1 `claims` with the constant key, under [`KID`].
+///
+/// A SNAP accepts the token only if it resolves its keys from [`jwks_document`].
+pub fn sign_v1(claims: &SnapTokenClaims) -> String {
+    let (encoding_key, _) = crate::v0::insecure_const_snap_token_key_pair();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some(KID.to_owned());
+
+    jsonwebtoken::encode(&header, claims, &encoding_key).expect("the constant key signs any claims")
 }
 
 /// Serves [`jwks_document`] on a loopback port, and returns the URL.

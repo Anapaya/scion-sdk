@@ -90,6 +90,17 @@ impl AnyClaims {
             AnyClaims::V0(c) => c.jti.clone(),
         }
     }
+
+    /// Returns the customer domains of the [`v1::WAP_SPONSOR_DSTS_CLAIM`], as
+    /// [`v1::SnapTokenClaims::wap_sponsor_dsts`] does.
+    ///
+    /// A V0 token has no private claims, so it never has the claim.
+    pub fn wap_sponsor_dsts(&self) -> Result<Option<Vec<String>>, serde_json::Error> {
+        match self {
+            AnyClaims::V1(c) => c.wap_sponsor_dsts(),
+            AnyClaims::V0(_) => Ok(None),
+        }
+    }
 }
 
 impl Token for AnyClaims {

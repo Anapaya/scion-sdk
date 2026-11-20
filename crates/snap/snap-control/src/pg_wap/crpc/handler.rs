@@ -20,6 +20,7 @@ use crate::pg_wap::{
     crpc::model::{
         AuthorizeTargetsError, AuthorizeTargetsRequest, AuthorizeTargetsResponse,
         ControlServiceAPIHandler, ResolveDomainError, ResolveDomainRequest, ResolveDomainResponse,
+        Sponsor,
     },
     dns::{DnsManager, DnsResolveError, DnsResolver},
     grants::{AuthorizeError, GrantManager},
@@ -67,12 +68,24 @@ impl<Resolver: DnsResolver> ControlServiceAPIHandler for WapControlHandler<Resol
     fn authorize_targets(
         &self,
         client_ip: IpAddr,
+        sponsor: Sponsor,
         request: AuthorizeTargetsRequest,
         now: SystemTime,
     ) -> Result<AuthorizeTargetsResponse, AuthorizeTargetsError> {
+        // If the sponsor does not pay for a target, refuse the whole request.
+        if let Some(target) = request
+            .targets
+            .keys()
+            .find(|target| !sponsor.targets.contains(*target))
+        {
+            return Err(AuthorizeTargetsError::NotSponsored(format!(
+                "the SNAP token does not sponsor the target {target}"
+            )));
+        }
+
         let expiry_time = self
             .grant
-            .authorize(client_ip, request.targets, now)
+            .authorize(client_ip, &sponsor, request.targets, now)
             .map_err(|err| {
                 let message = err.to_string();
 
@@ -213,13 +226,28 @@ mod tests {
         }
     }
 
+    /// A sponsor that pays for the first `n` targets of `request`.
+    fn sponsor_of(request: &AuthorizeTargetsRequest, n: usize) -> Sponsor {
+        Sponsor {
+            pssid: "pssid".to_owned(),
+            targets: request.targets.keys().take(n).cloned().collect(),
+            valid_until: UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX)),
+        }
+    }
+
     #[test]
     fn response_carries_the_wap_and_the_granted_expiry() {
         let client_ip = Ipv4Addr::new(192, 0, 2, 1).into();
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let request = request(1);
 
         let response = handler(10)
-            .authorize_targets(client_ip, request(1), now)
+            .authorize_targets(
+                client_ip,
+                sponsor_of(&request, request.targets.len()),
+                request,
+                now,
+            )
             .expect("the grant fits");
 
         assert_eq!(response.client_ip, client_ip);
@@ -230,15 +258,77 @@ mod tests {
 
     #[test]
     fn a_request_over_a_limit_is_invalid() {
+        let request = request(2);
+
         let err = handler(1)
             .authorize_targets(
                 Ipv4Addr::new(192, 0, 2, 1).into(),
-                request(2),
+                sponsor_of(&request, request.targets.len()),
+                request,
                 SystemTime::now(),
             )
             .expect_err("two targets do not fit");
 
         assert!(matches!(err, AuthorizeTargetsError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn should_fail_with_not_sponsored_if_one_target_is_outside_the_sponsor() {
+        let request = request(2);
+
+        let err = handler(10)
+            .authorize_targets(
+                Ipv4Addr::new(192, 0, 2, 1).into(),
+                sponsor_of(&request, 1),
+                request,
+                SystemTime::now(),
+            )
+            .expect_err("the second target has no sponsor");
+
+        assert!(
+            matches!(err, AuthorizeTargetsError::NotSponsored(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn should_grant_no_target_of_a_request_that_has_one_target_outside_the_sponsor() {
+        let client_ip = Ipv4Addr::new(192, 0, 2, 1).into();
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let request = request(2);
+        let sponsored = request.targets.keys().next().unwrap().clone();
+        let handler = handler(10);
+
+        handler
+            .authorize_targets(client_ip, sponsor_of(&request, 1), request, now)
+            .expect_err("the second target has no sponsor");
+
+        assert!(
+            handler
+                .grant
+                .dst_grant(client_ip, sponsored.as_domain(), now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn should_store_the_sponsor_of_the_call_on_the_grant() {
+        let client_ip = Ipv4Addr::new(192, 0, 2, 1).into();
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let request = request(1);
+        let target = request.targets.keys().next().unwrap().clone();
+        let sponsor = sponsor_of(&request, request.targets.len());
+        let handler = handler(10);
+
+        handler
+            .authorize_targets(client_ip, sponsor.clone(), request, now)
+            .expect("the grant fits");
+
+        let grant = handler
+            .grant
+            .dst_grant(client_ip, target.as_domain(), now)
+            .expect("the target is granted");
+        assert_eq!(grant.pssid(), sponsor.pssid);
     }
 
     #[tokio::test]

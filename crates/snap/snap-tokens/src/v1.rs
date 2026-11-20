@@ -20,6 +20,14 @@ use scion_sdk_token_validator::validator::Token;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The private claim that lists the customer domains that a token can sponsor on a WAP.
+///
+/// The value is a string that holds a JSON array of customer domains, for example
+/// `"[\"shop.example.com\", \"api.example.com\"]"`.
+///
+/// A customer domain is the SNI without the WAP ID and the WAP namespace.
+pub const WAP_SPONSOR_DSTS_CLAIM: &str = "wap_sponsor_dsts";
+
 /// The version 1 pseudo SCION subscription identifier.
 ///
 /// It is derived as Base64URL(0x00 || UUID_Bytes).
@@ -159,6 +167,35 @@ impl SnapTokenClaims {
     pub fn private_claims(&self) -> &BTreeMap<String, serde_json::Value> {
         &self.private_claims
     }
+
+    /// Returns the customer domains of the [`WAP_SPONSOR_DSTS_CLAIM`].
+    ///
+    /// If the token has no such claim, returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// If the claim is not a string that holds a JSON array of strings, returns an error.
+    pub fn wap_sponsor_dsts(&self) -> Result<Option<Vec<String>>, serde_json::Error> {
+        let Some(value) = self.private_claims.get(WAP_SPONSOR_DSTS_CLAIM) else {
+            return Ok(None);
+        };
+
+        // Decode the JSON array inside the string.
+        let encoded = String::deserialize(value)?;
+        let dsts = serde_json::from_str(&encoded)?;
+
+        Ok(Some(dsts))
+    }
+
+    /// Sets the [`WAP_SPONSOR_DSTS_CLAIM`] to `dsts`, a list of customer domains.
+    ///
+    /// If the token already has the claim, the new value replaces it.
+    pub fn set_wap_sponsor_dsts(&mut self, dsts: &[String]) {
+        let encoded = serde_json::to_string(dsts).expect("a list of strings encodes as JSON");
+
+        self.private_claims
+            .insert(WAP_SPONSOR_DSTS_CLAIM.to_owned(), encoded.into());
+    }
 }
 
 impl Token for SnapTokenClaims {
@@ -200,5 +237,102 @@ mod tests {
         // Deserialization
         let pssid2: Pssid = serde_json::from_str(&json).unwrap();
         assert_eq!(pssid2, pssid);
+    }
+
+    /// Claims without private claims.
+    fn claims() -> SnapTokenClaims {
+        let now = SystemTime::now();
+
+        SnapTokenClaims::new(Pssid::new(Uuid::nil()), now, now, now)
+    }
+
+    /// Claims with `value` as the raw value of the [`WAP_SPONSOR_DSTS_CLAIM`].
+    fn claims_with_raw_dsts(value: serde_json::Value) -> SnapTokenClaims {
+        let mut claims = claims();
+        claims
+            .set_private_claim(WAP_SPONSOR_DSTS_CLAIM.to_owned(), value)
+            .unwrap();
+
+        claims
+    }
+
+    mod wap_sponsor_dsts {
+        use serde_json::json;
+
+        use super::*;
+
+        #[test]
+        fn should_return_the_domains_of_a_claim_that_holds_a_json_array_in_a_string() {
+            let claims = claims_with_raw_dsts(json!("[\"a.example.com\", \"b.example.com\"]"));
+
+            let dsts = claims.wap_sponsor_dsts().unwrap();
+
+            assert_eq!(
+                dsts,
+                Some(vec!["a.example.com".to_owned(), "b.example.com".to_owned()])
+            );
+        }
+
+        #[test]
+        fn should_return_none_if_the_token_has_no_claim() {
+            assert_eq!(claims().wap_sponsor_dsts().unwrap(), None);
+        }
+
+        #[test]
+        fn should_fail_if_the_claim_is_a_bare_json_array_and_not_a_string() {
+            let claims = claims_with_raw_dsts(json!(["a.example.com"]));
+
+            claims.wap_sponsor_dsts().unwrap_err();
+        }
+
+        #[test]
+        fn should_fail_if_the_string_does_not_hold_a_json_array_of_strings() {
+            for value in ["a.example.com", "[1, 2]", "{\"a\": \"b\"}"] {
+                let claims = claims_with_raw_dsts(json!(value));
+
+                claims.wap_sponsor_dsts().unwrap_err();
+            }
+        }
+    }
+
+    mod set_wap_sponsor_dsts {
+        use serde_json::json;
+
+        use super::*;
+
+        #[test]
+        fn should_write_the_array_as_a_json_string() {
+            let mut claims = claims();
+
+            claims.set_wap_sponsor_dsts(&["a.example.com".to_owned()]);
+
+            assert_eq!(
+                claims.private_claims().get(WAP_SPONSOR_DSTS_CLAIM),
+                Some(&json!("[\"a.example.com\"]"))
+            );
+        }
+
+        #[test]
+        fn should_write_a_claim_that_wap_sponsor_dsts_reads_back() {
+            let dsts = vec!["a.example.com".to_owned(), "b.example.com".to_owned()];
+            let mut claims = claims();
+
+            claims.set_wap_sponsor_dsts(&dsts);
+
+            assert_eq!(claims.wap_sponsor_dsts().unwrap(), Some(dsts));
+        }
+
+        #[test]
+        fn should_replace_an_earlier_value() {
+            let mut claims = claims();
+
+            claims.set_wap_sponsor_dsts(&["a.example.com".to_owned()]);
+            claims.set_wap_sponsor_dsts(&["b.example.com".to_owned()]);
+
+            assert_eq!(
+                claims.wap_sponsor_dsts().unwrap(),
+                Some(vec!["b.example.com".to_owned()])
+            );
+        }
     }
 }

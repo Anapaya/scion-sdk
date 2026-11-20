@@ -220,7 +220,7 @@ mod tests {
     use crate::{
         pg_wap::crpc::model::{
             AuthorizeTargetsError, AuthorizeTargetsRequest, AuthorizeTargetsResponse,
-            ResolveDomainError, ResolveDomainRequest, ResolveDomainResponse,
+            ResolveDomainError, ResolveDomainRequest, ResolveDomainResponse, Sponsor,
         },
         server::underlays::{SnapUnderlay, UdpUnderlay},
     };
@@ -299,6 +299,7 @@ mod tests {
         fn authorize_targets(
             &self,
             _client_ip: IpAddr,
+            _sponsor: Sponsor,
             _request: AuthorizeTargetsRequest,
             _now: SystemTime,
         ) -> Result<AuthorizeTargetsResponse, AuthorizeTargetsError> {
