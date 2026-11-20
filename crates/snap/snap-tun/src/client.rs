@@ -24,14 +24,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ana_gotatun::{
-    packet::PacketBufPool,
-    x25519::{self, PublicKey},
-};
-
-/// Size of the packet buffer pool used for SNAP tunnels.
-/// This represents the maximum packet size that can be handled.
-pub const PACKET_BUF_POOL_SIZE: usize = 65535;
+use ana_gotatun::x25519::{self, PublicKey};
 
 /// Use a default value of 10 seconds for Persistent keepalive seconds for SNAP tunnels.
 /// This should be short enough to keep NAT mappings alive.
@@ -297,7 +290,6 @@ impl SnapTunEndpoint {
         control_plane_client: Arc<dyn SnapTunControlPlaneClient>,
         underlay_socket: Arc<tokio::net::UdpSocket>,
         receive_queue_capacity: usize,
-        pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
     ) -> Result<SnapTunnel, ConnectSnapTunSocketError> {
         let guard = self
             .state
@@ -312,7 +304,6 @@ impl SnapTunEndpoint {
             dataplane_address,
             receive_queue_capacity,
             Some(PERSISTENT_KEEPALIVE_SECONDS),
-            pool,
         )
         .await?)
     }

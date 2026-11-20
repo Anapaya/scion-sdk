@@ -24,6 +24,7 @@ utoipa = { workspace = true, features = ["time"] }
 x25519-dalek = { workspace = true }
 
 # Local dependencies
+scion-sdk-buffer-pool = { workspace = true }
 scion-sdk-observability = { workspace = true }
 scion-sdk-utils = { workspace = true }
 sciparse = { workspace = true }

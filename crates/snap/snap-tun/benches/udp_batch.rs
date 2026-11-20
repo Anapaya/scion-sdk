@@ -46,7 +46,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ana_gotatun::packet::PacketBufPool;
 use snap_tun::udp_batch::{RecvBatchError, UdpBatchReceiver};
 use socket2::SockRef;
 use tokio::{net::UdpSocket, runtime::Runtime, time};
@@ -113,14 +112,13 @@ struct BurstSender {
 struct NonBatchedScenario {
     sender: BurstSender,
     receiver: UdpSocket,
-    pool: PacketBufPool<BENCH_PACKET_SIZE>,
+    buffer: Box<[u8]>,
 }
 
 struct BatchedScenario<const BATCH_SIZE: usize> {
     sender: BurstSender,
     receiver_socket: UdpSocket,
-    receiver: UdpBatchReceiver<BATCH_SIZE, BENCH_PACKET_SIZE>,
-    pool: PacketBufPool<BENCH_PACKET_SIZE>,
+    receiver: UdpBatchReceiver<BATCH_SIZE>,
 }
 
 fn runtime() -> &'static Runtime {
@@ -211,7 +209,7 @@ impl NonBatchedScenario {
         Ok(Self {
             sender,
             receiver,
-            pool: PacketBufPool::new(1),
+            buffer: vec![0; BENCH_PACKET_SIZE].into_boxed_slice(),
         })
     }
 
@@ -225,9 +223,8 @@ impl NonBatchedScenario {
         let start = Instant::now();
 
         while start.elapsed() < duration {
-            let mut packet = self.pool.get();
             let (size, _from) =
-                time::timeout(recv_timeout(), self.receiver.recv_from(packet.as_mut()))
+                time::timeout(recv_timeout(), self.receiver.recv_from(&mut self.buffer))
                     .await
                     .map_err(|_| {
                         io::Error::other(
@@ -258,14 +255,11 @@ impl<const BATCH_SIZE: usize> BatchedScenario<BATCH_SIZE> {
         let endpoints = veth_endpoints();
         let receiver_socket = bind_receiver_socket(endpoints.receiver_bind)?;
         let sender = BurstSender::new(endpoints.sender_bind, receiver_socket.local_addr()?)?;
-        let pool = PacketBufPool::new(BATCH_SIZE);
-        let receiver =
-            UdpBatchReceiver::<BATCH_SIZE, BENCH_PACKET_SIZE>::new(&receiver_socket, &pool)?;
+        let receiver = UdpBatchReceiver::<BATCH_SIZE>::new(&receiver_socket)?;
         Ok(Self {
             sender,
             receiver_socket,
             receiver,
-            pool,
         })
     }
 
@@ -283,7 +277,7 @@ impl<const BATCH_SIZE: usize> BatchedScenario<BATCH_SIZE> {
             time::timeout(
                 recv_timeout(),
                 self.receiver
-                    .recv_batch(&self.receiver_socket, &self.pool, |packet, _from| {
+                    .recv_batch(&self.receiver_socket, |packet, _from| {
                         packets += 1;
                         bytes += packet.len();
                         handled += 1;

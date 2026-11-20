@@ -14,9 +14,9 @@
 
 //! Helpers for batched UDP receive and transmit operations used by SNAP tunnel I/O.
 //!
-//! `UdpBatchReceiver` batches receive-side work with a fixed compile-time batch size,
-//! while `UdpBatchSender` batches same-sized datagrams to the same destination so the
-//! underlying socket can take advantage of UDP segmentation offload when available.
+//! `UdpBatchReceiver` receives a batch of datagrams into buffers that it owns. The batch size is a
+//! compile-time constant. `UdpBatchSender` batches datagrams of the same size to the
+//! same destination. The socket can then use UDP segmentation offload, if it is available.
 //!
 //! Both helpers are intended to be created once per socket and reused. They keep
 //! batch-sized scratch state alive so repeated calls can reuse packet buffers and
@@ -27,21 +27,31 @@ use std::{
     io,
     io::IoSliceMut,
     net::SocketAddr,
+    ops::Deref,
     time::{Duration, Instant},
 };
 
-use ana_gotatun::packet::{Packet, PacketBufPool};
 use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use tokio::{io::Interest, net::UdpSocket};
 
 const MAX_BATCH_SIZE: usize = 64;
 
-/// Maximum payload of a single UDP datagram, i.e. 64 KiB minus the IPv4 and UDP headers.
+/// Maximum payload of a single UDP datagram on IPv4.
+///
+/// The value is the maximum IPv4 packet length (65535 bytes) minus the IPv4 header without
+/// options (20 bytes) and the UDP header (8 bytes).
 ///
 /// The kernel rejects larger sends with `EMSGSIZE`, so this also bounds how many equally
 /// sized datagrams may be coalesced into one segmentation-offloaded transmit. IPv6 without
 /// extension headers would allow 20 bytes more, which this bound conservatively gives up.
-const MAX_UDP_PAYLOAD_SIZE: usize = u16::MAX as usize - 20 - 8;
+pub(crate) const MAX_UDP_PAYLOAD_SIZE: usize = u16::MAX as usize - 20 - 8;
+
+/// The size of a receive buffer.
+///
+/// With UDP generic receive offload (GRO), the kernel joins up to 64 datagrams of one flow into
+/// one receive of up to 64 KiB. `recvmmsg` discards the bytes that do not fit into the buffer, so
+/// a smaller buffer loses datagrams.
+const RECV_BUF_SIZE: usize = u16::MAX as usize;
 
 /// How often a discarded datagram is reported at warning level.
 ///
@@ -77,18 +87,18 @@ pub enum RecvBatchError<E> {
 /// Errors returned while queueing packets for batched transmission.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum QueuePacketError {
+pub enum QueuePacketError<B> {
     /// The sender queue is full and cannot accept another packet right now.
     Full {
         /// The unsent packet.
-        packet: Packet,
+        packet: B,
         /// The original target address of the unsent packet.
         target: SocketAddr,
     },
     /// The packet is larger than the configured sender scratch budget.
     PacketTooLarge {
         /// The oversized packet.
-        packet: Packet,
+        packet: B,
         /// The original target address of the oversized packet.
         target: SocketAddr,
         /// The packet length in bytes.
@@ -141,25 +151,22 @@ fn clear_socket_segment_size(socket: &UdpSocket) -> io::Result<()> {
 /// UdpBatchReceiver wraps a standard UDP socket and provides batched receive operations.
 ///
 /// It receives up to `BATCH_SIZE` UDP datagrams in one socket read cycle and is
-/// intended to be reused for as long as that socket is active. Reusing it keeps
-/// the receive slots checked out from the pool so repeated receive calls can stay
-/// on the fast path.
-///
-/// `BUFFER_SIZE` controls the size of packet buffers drawn from the provided pool.
-/// `BATCH_SIZE * BUFFER_SIZE` bytes of memory will be reserved for the receive buffer.
-pub struct UdpBatchReceiver<const BATCH_SIZE: usize, const BUFFER_SIZE: usize = 4096> {
+/// intended to be reused for as long as that socket is active. The receiver owns one buffer for
+/// each datagram of a batch and uses the same buffers for every receive.
+pub struct UdpBatchReceiver<const BATCH_SIZE: usize> {
     state: UdpSocketState,
     recv_meta: [RecvMeta; BATCH_SIZE],
-    recv_slots: [Packet; BATCH_SIZE],
+    recv_slots: [Box<[u8]>; BATCH_SIZE],
 }
 
-impl<const BATCH_SIZE: usize, const BUFFER_SIZE: usize> UdpBatchReceiver<BATCH_SIZE, BUFFER_SIZE> {
+impl<const BATCH_SIZE: usize> UdpBatchReceiver<BATCH_SIZE> {
     /// Creates a receiver configured for a fixed compile-time batch size.
     ///
-    /// The receiver keeps `BATCH_SIZE` packet buffers checked out from `pool` until
-    /// it is dropped, so callers should typically create one receiver per socket and
-    /// reuse it across receive calls.
-    pub fn new(socket: &UdpSocket, pool: &PacketBufPool<BUFFER_SIZE>) -> io::Result<Self> {
+    /// The receiver allocates `BATCH_SIZE` buffers of 64 KiB and keeps them until it is dropped,
+    /// so callers should typically create one receiver per socket and reuse it across receive
+    /// calls. A buffer holds the largest UDP datagram and the largest receive with UDP generic
+    /// receive offload.
+    pub fn new(socket: &UdpSocket) -> io::Result<Self> {
         assert!(
             BATCH_SIZE > 0,
             "UdpBatchReceiver BATCH_SIZE must be greater than zero"
@@ -169,23 +176,24 @@ impl<const BATCH_SIZE: usize, const BUFFER_SIZE: usize> UdpBatchReceiver<BATCH_S
             "UdpBatchReceiver BATCH_SIZE must not exceed MAX_BATCH_SIZE"
         );
         let state = new_socket_state(socket)?;
-        let recv_slots = std::array::from_fn(|_| pool.get());
         Ok(Self {
             state,
             recv_meta: std::array::from_fn(|_| RecvMeta::default()),
-            recv_slots,
+            recv_slots: std::array::from_fn(|_| vec![0; RECV_BUF_SIZE].into_boxed_slice()),
         })
     }
 
     /// Receives a batch of packets and invokes `handler` for each decoded datagram.
+    ///
+    /// Each buffer that `handler` gets holds exactly one datagram. The buffer is a part of a
+    /// receive buffer, and `handler` can change it in place, for example to decrypt it.
     pub async fn recv_batch<E, F>(
         &mut self,
         socket: &UdpSocket,
-        pool: &PacketBufPool<BUFFER_SIZE>,
         mut handler: F,
     ) -> Result<(), RecvBatchError<E>>
     where
-        F: FnMut(Packet, SocketAddr) -> Result<(), E>,
+        F: FnMut(&mut [u8], SocketAddr) -> Result<(), E>,
     {
         let received = loop {
             socket.readable().await.map_err(RecvBatchError::Io)?;
@@ -197,64 +205,40 @@ impl<const BATCH_SIZE: usize, const BUFFER_SIZE: usize> UdpBatchReceiver<BATCH_S
         };
 
         for index in 0..received {
-            self.handle_received(index, pool, &mut handler)
+            self.handle_received(index, &mut handler)
                 .map_err(RecvBatchError::Handler)?;
         }
 
         Ok(())
     }
 
-    fn handle_received<E, F>(
-        &mut self,
-        index: usize,
-        pool: &PacketBufPool<BUFFER_SIZE>,
-        handler: &mut F,
-    ) -> Result<(), E>
+    fn handle_received<E, F>(&mut self, index: usize, handler: &mut F) -> Result<(), E>
     where
-        F: FnMut(Packet, SocketAddr) -> Result<(), E>,
+        F: FnMut(&mut [u8], SocketAddr) -> Result<(), E>,
     {
-        // `quinn_udp` can report one large receive buffer together with a stride
-        // when the kernel coalesced multiple datagrams. Split that back into
-        // logical packets here so downstream code keeps its usual one-packet-at-a-time view.
         let meta = self.recv_meta[index];
         if meta.len == 0 {
             return Ok(());
         }
+        // `quinn_udp` can report one large receive buffer together with a stride
+        // when the kernel coalesced multiple datagrams. Split that back into
+        // logical packets here so downstream code keeps its usual one-packet-at-a-time view.
         let stride = if meta.stride == 0 {
             meta.len
         } else {
             meta.stride
         };
-        if stride >= meta.len {
-            // Hand ownership of the filled slot to the caller and immediately put a
-            // fresh buffer back into the slot so the next batch can reuse the same layout.
-            let mut packet = std::mem::replace(&mut self.recv_slots[index], pool.get());
-            packet.truncate(meta.len);
-            handler(packet, meta.addr)?;
-            return Ok(());
-        }
-
-        // Keep the receive slots permanently populated and carve a coalesced buffer
-        // into individually owned segments only when the kernel told us multiple
-        // datagrams were packed into one receive slot.
-        let packet = std::mem::replace(&mut self.recv_slots[index], pool.get());
-        for chunk in packet[..meta.len].chunks(stride) {
-            let mut segment = pool.get();
-            segment[..chunk.len()].copy_from_slice(chunk);
-            segment.truncate(chunk.len());
-            handler(segment, meta.addr)?;
+        for datagram in self.recv_slots[index][..meta.len].chunks_mut(stride) {
+            handler(datagram, meta.addr)?;
         }
         Ok(())
     }
 
     fn try_recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
-        // Keep the receive slots alive across calls and hand them directly to the
-        // socket so a steady-state receive loop does not need to re-acquire buffers
-        // from the pool on every readiness notification.
         let mut bufs_uninit: [std::mem::MaybeUninit<IoSliceMut<'_>>; BATCH_SIZE] =
             std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
-        for (index, packet) in self.recv_slots.iter_mut().enumerate() {
-            bufs_uninit[index].write(IoSliceMut::new(packet.as_mut()));
+        for (index, slot) in self.recv_slots.iter_mut().enumerate() {
+            bufs_uninit[index].write(IoSliceMut::new(slot));
         }
         // SAFETY: Every element of `bufs_uninit` was written in the loop above, so
         // all `BATCH_SIZE` slots are fully initialised. `MaybeUninit<T>` is guaranteed
@@ -279,10 +263,11 @@ impl<const BATCH_SIZE: usize, const BUFFER_SIZE: usize> UdpBatchReceiver<BATCH_S
 /// reusable scratch buffer and a small transmit queue so successive flushes do not
 /// need to rebuild that state from scratch.
 ///
-/// `MAX_PACKET_SIZE` determines the capacity reserved for the transmit scratch buffer.
-pub struct UdpBatchSender<const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize = 4096> {
+/// `B` is the type of the queued packets. `MAX_PACKET_SIZE` determines the capacity reserved
+/// for the transmit scratch buffer.
+pub struct UdpBatchSender<B, const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize = 4096> {
     state: UdpSocketState,
-    queued_packets: VecDeque<(SocketAddr, Packet)>,
+    queued_packets: VecDeque<(SocketAddr, B)>,
     scratch: Vec<u8>,
     /// Datagrams discarded since [`UdpBatchSender::take_discarded_datagrams`] was last called.
     discarded_datagrams: u64,
@@ -292,8 +277,8 @@ pub struct UdpBatchSender<const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize 
     discards_since_log: u64,
 }
 
-impl<const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize>
-    UdpBatchSender<BATCH_SIZE, MAX_PACKET_SIZE>
+impl<B: Deref<Target = [u8]>, const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize>
+    UdpBatchSender<B, BATCH_SIZE, MAX_PACKET_SIZE>
 {
     /// Creates a sender configured for a fixed compile-time batch size.
     ///
@@ -337,9 +322,9 @@ impl<const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize>
     /// the egress path MTU are rejected by the kernel and are discarded when flushing.
     pub fn try_queue_packet(
         &mut self,
-        packet: Packet,
+        packet: B,
         target: SocketAddr,
-    ) -> Result<(), QueuePacketError> {
+    ) -> Result<(), QueuePacketError<B>> {
         let packet_len = packet.len();
         if packet.len() > MAX_PACKET_SIZE {
             return Err(QueuePacketError::PacketTooLarge {
@@ -514,50 +499,30 @@ impl<const BATCH_SIZE: usize, const MAX_PACKET_SIZE: usize>
 mod tests {
     use std::{net::SocketAddr, time::Duration};
 
-    use ana_gotatun::packet::PacketBufPool;
     use tokio::net::UdpSocket;
 
     use super::{MAX_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBatchReceiver, UdpBatchSender};
 
     const TEST_PACKET_SIZE: usize = 128;
 
-    fn packet_pool() -> PacketBufPool<TEST_PACKET_SIZE> {
-        PacketBufPool::new(MAX_BATCH_SIZE)
-    }
+    type TestSender<const MAX_PACKET_SIZE: usize = TEST_PACKET_SIZE> =
+        UdpBatchSender<Vec<u8>, MAX_BATCH_SIZE, MAX_PACKET_SIZE>;
 
     async fn bound_socket() -> UdpSocket {
         UdpSocket::bind("127.0.0.1:0").await.unwrap()
-    }
-
-    fn packet_from_bytes(
-        pool: &PacketBufPool<TEST_PACKET_SIZE>,
-        bytes: &[u8],
-    ) -> ana_gotatun::packet::Packet {
-        let mut packet = pool.get();
-        packet[..bytes.len()].copy_from_slice(bytes);
-        packet.truncate(bytes.len());
-        packet
     }
 
     #[tokio::test]
     async fn flushes_partially_full_sender_batch() {
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
-        let pool = packet_pool();
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
 
         sender
-            .try_queue_packet(
-                packet_from_bytes(&pool, b"one"),
-                receiver_socket.local_addr().unwrap(),
-            )
+            .try_queue_packet(b"one".to_vec(), receiver_socket.local_addr().unwrap())
             .unwrap();
         sender
-            .try_queue_packet(
-                packet_from_bytes(&pool, b"two"),
-                receiver_socket.local_addr().unwrap(),
-            )
+            .try_queue_packet(b"two".to_vec(), receiver_socket.local_addr().unwrap())
             .unwrap();
 
         sender.flush(&sender_socket).await.unwrap();
@@ -577,27 +542,16 @@ mod tests {
         let sender_socket = bound_socket().await;
         let first_target = bound_socket().await;
         let second_target = bound_socket().await;
-        let pool = packet_pool();
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
 
         sender
-            .try_queue_packet(
-                packet_from_bytes(&pool, b"alpha"),
-                first_target.local_addr().unwrap(),
-            )
+            .try_queue_packet(b"alpha".to_vec(), first_target.local_addr().unwrap())
             .unwrap();
         sender
-            .try_queue_packet(
-                packet_from_bytes(&pool, b"beta"),
-                second_target.local_addr().unwrap(),
-            )
+            .try_queue_packet(b"beta".to_vec(), second_target.local_addr().unwrap())
             .unwrap();
         sender
-            .try_queue_packet(
-                packet_from_bytes(&pool, b"gamma"),
-                first_target.local_addr().unwrap(),
-            )
+            .try_queue_packet(b"gamma".to_vec(), first_target.local_addr().unwrap())
             .unwrap();
 
         sender.flush(&sender_socket).await.unwrap();
@@ -624,17 +578,12 @@ mod tests {
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
         let target = receiver_socket.local_addr().unwrap();
-        let pool = PacketBufPool::<OVERSIZED_PACKET_SIZE>::new(2);
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, OVERSIZED_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<OVERSIZED_PACKET_SIZE>::new(&sender_socket).unwrap();
 
-        let mut oversized = pool.get();
-        oversized.truncate(OVERSIZED_PACKET_SIZE);
+        let oversized = vec![0; OVERSIZED_PACKET_SIZE];
         sender.try_queue_packet(oversized, target).unwrap();
 
-        let mut deliverable = pool.get();
-        deliverable[..5].copy_from_slice(b"after");
-        deliverable.truncate(5);
+        let deliverable = b"after".to_vec();
         sender.try_queue_packet(deliverable, target).unwrap();
 
         sender.flush(&sender_socket).await.unwrap();
@@ -665,15 +614,10 @@ mod tests {
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
         let target = receiver_socket.local_addr().unwrap();
-        let pool = PacketBufPool::<LARGE_PACKET_SIZE>::new(MAX_BATCH_SIZE + 1);
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
-        let _receiver =
-            UdpBatchReceiver::<MAX_BATCH_SIZE, LARGE_PACKET_SIZE>::new(&sender_socket, &pool)
-                .unwrap();
+        let mut sender = TestSender::<LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let _receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&sender_socket).unwrap();
 
-        let mut packet = pool.get();
-        packet.truncate(LARGE_PACKET_SIZE);
+        let packet = vec![0; LARGE_PACKET_SIZE];
         sender.try_queue_packet(packet, target).unwrap();
         sender.flush(&sender_socket).await.unwrap();
 
@@ -693,13 +637,10 @@ mod tests {
 
         let sender_socket = bound_socket().await;
         let target = bound_socket().await.local_addr().unwrap();
-        let pool = PacketBufPool::<LARGE_PACKET_SIZE>::new(MAX_BATCH_SIZE);
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
 
         for _ in 0..MAX_BATCH_SIZE {
-            let mut packet = pool.get();
-            packet.truncate(LARGE_PACKET_SIZE);
+            let packet = vec![0; LARGE_PACKET_SIZE];
             sender.try_queue_packet(packet, target).unwrap();
         }
 
@@ -726,14 +667,10 @@ mod tests {
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
         let target = receiver_socket.local_addr().unwrap();
-        let pool = packet_pool();
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<TEST_PACKET_SIZE>::new(&sender_socket).unwrap();
 
         for _ in 0..PACKETS {
-            sender
-                .try_queue_packet(packet_from_bytes(&pool, b""), target)
-                .unwrap();
+            sender.try_queue_packet(b"".to_vec(), target).unwrap();
         }
 
         let (_, segment_size, segments) = sender.fill_scratch_from_front(true);
@@ -767,13 +704,10 @@ mod tests {
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
         let target = receiver_socket.local_addr().unwrap();
-        let pool = PacketBufPool::<LARGE_PACKET_SIZE>::new(PACKETS);
-        let mut sender =
-            UdpBatchSender::<MAX_BATCH_SIZE, LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
+        let mut sender = TestSender::<LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
 
         for index in 0..PACKETS {
-            let mut packet = pool.get();
-            packet.truncate(LARGE_PACKET_SIZE);
+            let mut packet = vec![0; LARGE_PACKET_SIZE];
             packet[0] = index as u8;
             sender.try_queue_packet(packet, target).unwrap();
         }
@@ -809,9 +743,7 @@ mod tests {
     #[tokio::test]
     async fn receive_with_stride_smaller_than_length_splits_segments() {
         let socket = bound_socket().await;
-        let pool = packet_pool();
-        let mut receiver =
-            UdpBatchReceiver::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&socket, &pool).unwrap();
+        let mut receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&socket).unwrap();
         let source = "127.0.0.1:30000".parse::<SocketAddr>().unwrap();
 
         receiver.recv_meta[0].addr = source;
@@ -821,7 +753,7 @@ mod tests {
 
         let mut seen = Vec::new();
         receiver
-            .handle_received(0, &pool, &mut |packet, addr| {
+            .handle_received(0, &mut |packet, addr| {
                 seen.push((packet[..].to_vec(), addr));
                 Ok::<(), ()>(())
             })
@@ -840,9 +772,7 @@ mod tests {
     #[tokio::test]
     async fn receive_with_stride_at_least_length_uses_single_packet() {
         let socket = bound_socket().await;
-        let pool = packet_pool();
-        let mut receiver =
-            UdpBatchReceiver::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&socket, &pool).unwrap();
+        let mut receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&socket).unwrap();
         let source = "127.0.0.1:30001".parse::<SocketAddr>().unwrap();
 
         receiver.recv_meta[0].addr = source;
@@ -852,7 +782,7 @@ mod tests {
 
         let mut seen = Vec::new();
         receiver
-            .handle_received(0, &pool, &mut |packet, addr| {
+            .handle_received(0, &mut |packet, addr| {
                 seen.push((packet[..].to_vec(), addr));
                 Ok::<(), ()>(())
             })
@@ -861,27 +791,134 @@ mod tests {
         assert_eq!(seen, vec![(b"hello".to_vec(), source)]);
     }
 
+    /// A receive with UDP generic receive offload holds up to 64 KiB of datagrams. The buffer of
+    /// the receiver must hold all of them.
+    #[tokio::test]
+    async fn receive_splits_the_largest_coalesced_receive() {
+        const SEGMENT_SIZE: usize = 1400;
+        let segments = u16::MAX as usize / SEGMENT_SIZE;
+        let len = segments * SEGMENT_SIZE;
+
+        let socket = bound_socket().await;
+        let mut receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&socket).unwrap();
+        receiver.recv_meta[0].len = len;
+        receiver.recv_meta[0].stride = SEGMENT_SIZE;
+        for (index, segment) in receiver.recv_slots[0][..len]
+            .chunks_mut(SEGMENT_SIZE)
+            .enumerate()
+        {
+            segment.fill(index as u8);
+        }
+
+        let mut seen = Vec::new();
+        receiver
+            .handle_received(0, &mut |datagram, _| {
+                seen.push(datagram.to_vec());
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+
+        assert_eq!(seen.len(), segments);
+        for (index, datagram) in seen.iter().enumerate() {
+            assert_eq!(datagram, &vec![index as u8; SEGMENT_SIZE]);
+        }
+    }
+
+    /// Receives batches until `count` datagrams arrived. Returns the datagrams and the
+    /// receive metadata of the first batch.
+    async fn receive_datagrams(
+        receiver: &mut UdpBatchReceiver<MAX_BATCH_SIZE>,
+        socket: &UdpSocket,
+        count: usize,
+    ) -> (Vec<Vec<u8>>, quinn_udp::RecvMeta) {
+        let mut seen = Vec::new();
+        let mut first_meta = None;
+        while seen.len() < count {
+            let received = tokio::time::timeout(
+                Duration::from_secs(2),
+                receiver.recv_batch(socket, |datagram, _| {
+                    seen.push(datagram.to_vec());
+                    Ok::<(), ()>(())
+                }),
+            )
+            .await
+            .expect("timeout waiting for the datagrams");
+            assert!(received.is_ok(), "the receive failed");
+            first_meta.get_or_insert(receiver.recv_meta[0]);
+        }
+        (seen, first_meta.expect("at least one receive"))
+    }
+
+    #[tokio::test]
+    async fn receive_delivers_every_datagram_and_reuses_the_buffers() {
+        let socket = bound_socket().await;
+        let target = socket.local_addr().unwrap();
+        let mut receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&socket).unwrap();
+        let peer = bound_socket().await;
+
+        let datagrams: [&[u8]; 3] = [b"first datagram", b"second", b"3"];
+        for datagram in datagrams {
+            peer.send_to(datagram, target).await.unwrap();
+        }
+        let (seen, _) = receive_datagrams(&mut receiver, &socket, datagrams.len()).await;
+        assert_eq!(seen, datagrams.map(<[u8]>::to_vec));
+
+        // The second receive uses the same buffers. A shorter datagram must not show the bytes of
+        // the datagram before it.
+        peer.send_to(b"x", target).await.unwrap();
+        let (seen, _) = receive_datagrams(&mut receiver, &socket, 1).await;
+        assert_eq!(seen, vec![b"x".to_vec()]);
+    }
+
+    /// With segmentation offload on the sender and receive offload on the receiver, the kernel
+    /// delivers the datagrams of one transmit in one receive. The receiver splits them again.
+    #[tokio::test]
+    async fn receive_splits_the_datagrams_of_a_segmented_transmit() {
+        const SEGMENT_SIZE: usize = 1000;
+        const SEGMENTS: usize = 10;
+
+        let socket = bound_socket().await;
+        let target = socket.local_addr().unwrap();
+        let mut receiver = UdpBatchReceiver::<MAX_BATCH_SIZE>::new(&socket).unwrap();
+        let sender_socket = bound_socket().await;
+        let mut sender = TestSender::<SEGMENT_SIZE>::new(&sender_socket).unwrap();
+        for index in 0..SEGMENTS {
+            sender
+                .try_queue_packet(vec![index as u8; SEGMENT_SIZE], target)
+                .unwrap();
+        }
+        sender.flush(&sender_socket).await.unwrap();
+
+        let (seen, first_meta) = receive_datagrams(&mut receiver, &socket, SEGMENTS).await;
+        let expected: Vec<_> = (0..SEGMENTS)
+            .map(|index| vec![index as u8; SEGMENT_SIZE])
+            .collect();
+        assert_eq!(seen, expected);
+        if sender.state.max_gso_segments() > 1 && receiver.state.gro_segments() > 1 {
+            assert_eq!(
+                (first_meta.len, first_meta.stride),
+                (SEGMENTS * SEGMENT_SIZE, SEGMENT_SIZE),
+                "the kernel did not deliver the transmit in one receive"
+            );
+        }
+    }
+
     #[test]
     fn refuses_to_grow_beyond_batch_capacity() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let socket = bound_socket().await;
-            let pool = packet_pool();
-            let mut sender =
-                UdpBatchSender::<MAX_BATCH_SIZE, TEST_PACKET_SIZE>::new(&socket).unwrap();
+            let mut sender = TestSender::<TEST_PACKET_SIZE>::new(&socket).unwrap();
 
             for _ in 0..MAX_BATCH_SIZE {
                 sender
-                    .try_queue_packet(packet_from_bytes(&pool, b"x"), socket.local_addr().unwrap())
+                    .try_queue_packet(b"x".to_vec(), socket.local_addr().unwrap())
                     .unwrap();
             }
 
             assert!(
                 sender
-                    .try_queue_packet(
-                        packet_from_bytes(&pool, b"overflow"),
-                        socket.local_addr().unwrap()
-                    )
+                    .try_queue_packet(b"overflow".to_vec(), socket.local_addr().unwrap())
                     .is_err()
             );
         });

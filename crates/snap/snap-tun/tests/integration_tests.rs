@@ -23,14 +23,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ana_gotatun::{noise::rate_limiter::RateLimiter, packet::PacketBufPool, x25519};
+use ana_gotatun::{noise::rate_limiter::RateLimiter, x25519};
 use common::{
     mocks::{MockAuthorization, MockControlPlaneClient},
     server_harness::ServerHarness,
     test_helpers::{build_test_scion_packet, setup_test_environment},
 };
 use snap_tun::{
-    client::{PACKET_BUF_POOL_SIZE, SnapTunEndpoint},
+    client::{SnapTunEndpoint, SnapTunnel},
     server::SnapTunServer,
 };
 
@@ -48,7 +48,6 @@ async fn test_client_connect_and_echo() {
             env.mock_control_plane.clone(),
             env.client_socket.clone(),
             100,
-            PacketBufPool::<PACKET_BUF_POOL_SIZE>::new(1024),
         )
         .await
         .expect("Failed to connect tunnel");
@@ -63,10 +62,10 @@ async fn test_client_connect_and_echo() {
 
     // Send test packet
     let test_payload = b"Hello, SNAP tunnel!";
-    let mut test_packet = build_test_scion_packet(test_payload);
-    let test_packet_clone = test_packet.buf_mut().clone();
+    let test_packet = build_test_scion_packet(test_payload);
+    let test_packet_clone = test_packet.clone();
     tunnel
-        .send(test_packet)
+        .send(&test_packet)
         .await
         .expect("Failed to send packet");
 
@@ -103,6 +102,57 @@ async fn test_client_connect_and_echo() {
     );
 
     // Cleanup
+    drop(tunnel);
+    env.server_harness.stop().await;
+}
+
+#[tokio::test]
+async fn test_send_delivers_the_longest_payload_and_rejects_a_longer_one() {
+    let env = setup_test_environment().await;
+    let tunnel = env
+        .endpoint
+        .connect_tunnel(
+            env.server_static_identity,
+            env.server_harness.socket_addr(),
+            url::Url::parse("http://localhost:8080").unwrap(),
+            env.mock_control_plane.clone(),
+            env.client_socket.clone(),
+            100,
+        )
+        .await
+        .expect("Failed to connect tunnel");
+
+    let header_len = build_test_scion_packet(b"").len();
+    let longest = build_test_scion_packet(&vec![0xab; SnapTunnel::MAX_PAYLOAD_LEN - header_len]);
+    assert_eq!(longest.len(), SnapTunnel::MAX_PAYLOAD_LEN);
+
+    tunnel
+        .try_send(&longest)
+        .expect("Failed to send the longest payload with try_send");
+    let (received_packet, _) = env
+        .server_harness
+        .recv_from_tunnel(Duration::from_secs(2))
+        .await
+        .expect("Failed to receive the payload of try_send from tunnel");
+    assert_eq!(received_packet.as_ref(), longest.as_ref());
+
+    tunnel
+        .send(&longest)
+        .await
+        .expect("Failed to send the longest payload with send");
+    let (received_packet, _) = env
+        .server_harness
+        .recv_from_tunnel(Duration::from_secs(2))
+        .await
+        .expect("Failed to receive the payload of send from tunnel");
+    assert_eq!(received_packet.as_ref(), longest.as_ref());
+
+    let too_long = vec![0; SnapTunnel::MAX_PAYLOAD_LEN + 1];
+    let err = tunnel.try_send(&too_long).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let err = tunnel.send(&too_long).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
     drop(tunnel);
     env.server_harness.stop().await;
 }
@@ -164,7 +214,6 @@ async fn test_handshake_timeout_unregistered_identity() {
             mock_cp,
             client_socket,
             100,
-            PacketBufPool::<PACKET_BUF_POOL_SIZE>::new(1024),
         ),
     )
     .await;
@@ -197,7 +246,6 @@ async fn test_token_expiry_drops_tunnel() {
             env.mock_control_plane.clone(),
             env.client_socket.clone(),
             100,
-            PacketBufPool::<PACKET_BUF_POOL_SIZE>::new(1024),
         )
         .await
         .expect("Failed to connect tunnel");
@@ -212,7 +260,7 @@ async fn test_token_expiry_drops_tunnel() {
         let mut last_success = Instant::now();
         loop {
             tunnel
-                .send(build_test_scion_packet(test_payload))
+                .send(&build_test_scion_packet(test_payload))
                 .await
                 .expect("send queues");
             match env
@@ -280,7 +328,6 @@ async fn test_client_reregisters_with_new_token() {
             mock_cp.clone(),
             env.client_socket.clone(),
             100,
-            PacketBufPool::<PACKET_BUF_POOL_SIZE>::new(1024),
         )
         .await
         .expect("Failed to connect tunnel");
@@ -311,10 +358,10 @@ async fn test_client_reregisters_with_new_token() {
 
     // Send packet to verify tunnel still works after re-registration
     let test_payload = b"After re-registration";
-    let mut test_packet = build_test_scion_packet(test_payload);
-    let test_packet_clone = test_packet.buf_mut().clone();
+    let test_packet = build_test_scion_packet(test_payload);
+    let test_packet_clone = test_packet.clone();
     tunnel
-        .send(test_packet)
+        .send(&test_packet)
         .await
         .expect("Failed to send packet");
 
@@ -349,7 +396,6 @@ async fn test_duplicate_packets_do_not_drop_other_packets() {
             env.mock_control_plane.clone(),
             env.client_socket.clone(),
             PACKET_COUNT,
-            PacketBufPool::<PACKET_BUF_POOL_SIZE>::new(1024),
         )
         .await
         .expect("Failed to connect tunnel");
@@ -358,8 +404,7 @@ async fn test_duplicate_packets_do_not_drop_other_packets() {
     let mut sent = Vec::with_capacity(PACKET_COUNT);
     for i in 0..PACKET_COUNT {
         let payload = format!("packet {i}");
-        let mut packet = build_test_scion_packet(payload.as_bytes());
-        let bytes = packet.buf_mut().clone();
+        let bytes = build_test_scion_packet(payload.as_bytes());
         sent.push(bytes.clone());
         env.server_harness
             .send_to_tunnel(bytes, tunnel.local_addr());

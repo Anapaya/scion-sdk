@@ -14,7 +14,6 @@
 //! SNAP underlay socket.
 use std::{io, net, sync::Arc};
 
-use ana_gotatun::packet::PacketBufPool;
 use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest_connect_rpc::token_source::TokenSource;
@@ -22,7 +21,7 @@ use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr, core::view::View, packet::view::ScionRawPacketView,
 };
 use snap_control_client::client::{ControlPlaneApi as _, CrpcSnapControlClient};
-use snap_tun::client::{PACKET_BUF_POOL_SIZE, SnapTunEndpoint, SnapTunnel};
+use snap_tun::client::{SnapTunEndpoint, SnapTunnel};
 use tokio::{net::UdpSocket, task::JoinHandle};
 use url::Url;
 
@@ -44,7 +43,6 @@ pub(crate) struct SnapUnderlaySocket {
     pub inner: Arc<SnapTunnel>,
     local_addr: ScionSocketIpAddr,
     _task: Arc<SnapUnderlaySocketTaskHandle>,
-    pub(crate) pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
     /// A datagram received by [`readable`](UnderlaySocket::readable) but not yet returned by
     /// [`try_recv`](UnderlaySocket::try_recv).
     ///
@@ -61,7 +59,6 @@ impl SnapUnderlaySocket {
         snaptunnel_manager: &'_ SnapTunEndpoint,
         snap_token_source: Arc<dyn TokenSource>,
         receive_queue_capacity: usize,
-        pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
         crpc_client: Option<reqwest::Client>,
     ) -> Result<Self, crate::stack::ScionSocketBindError> {
         // Establish the initial tunnel.
@@ -128,7 +125,6 @@ impl SnapUnderlaySocket {
             Arc::new(snaptun_cp_client),
             Arc::new(socket),
             receive_queue_capacity,
-            pool.clone(),
         ).await.map_err(|e| crate::stack::ScionSocketBindError::SnapConnectionError(SnapConnectionError::TunnelEstablishment(e)))?;
 
         let tunnel_addr = tunnel.local_addr();
@@ -139,7 +135,6 @@ impl SnapUnderlaySocket {
             inner: Arc::new(tunnel),
             local_addr,
             _task: Arc::new(SnapUnderlaySocketTaskHandle(tokio::spawn(async {}))),
-            pool,
             peeked: tokio::sync::Mutex::new(None),
         })
     }
@@ -158,20 +153,7 @@ impl SnapUnderlaySocket {
 #[async_trait]
 impl UnderlaySocket for SnapUnderlaySocket {
     fn try_send(&self, packet: &ScionRawPacketView) -> Result<(), ScionSocketSendError> {
-        // TODO: ana gotatun requires ownership of the buffer, so we need to copy the packet into a
-        // new buffer. Should be looked into if it's possible to avoid this copy.
-
-        let mut buf = self.pool.get();
-        let pkt = packet.as_slice();
-
-        let packet_size = pkt.len();
-        {
-            let write = buf.buf_mut();
-            write.resize(packet_size, 0);
-            buf[..packet_size].copy_from_slice(pkt);
-        }
-
-        self.inner.try_send(buf).map_err(|e| {
+        self.inner.try_send(packet.as_slice()).map_err(|e| {
             if e.kind() == io::ErrorKind::ConnectionReset {
                 ScionSocketSendError::Closed
             } else {

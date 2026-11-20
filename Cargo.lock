@@ -5371,6 +5371,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "scion-sdk-buffer-pool"
+version = "0.9.0"
+
+[[package]]
 name = "scion-sdk-common-types"
 version = "0.9.0"
 dependencies = [
@@ -5433,7 +5437,6 @@ dependencies = [
 name = "scion-stack"
 version = "0.9.0"
 dependencies = [
- "ana-gotatun",
  "anapaya-aa-client",
  "anapaya-ead-client",
  "anapaya-ead-models",
@@ -6034,6 +6037,7 @@ dependencies = [
  "anyhow",
  "prometheus",
  "regex",
+ "scion-sdk-buffer-pool",
  "scion-sdk-observability",
  "scion-sdk-utils",
  "sciparse",

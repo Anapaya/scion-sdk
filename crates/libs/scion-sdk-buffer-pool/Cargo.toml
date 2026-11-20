@@ -1,0 +1,13 @@
+[package]
+name = "scion-sdk-buffer-pool"
+version = "0.9.0"
+edition.workspace = true
+authors = ["Anapaya & contributors"]
+license = "Apache-2.0"
+description = "A pool of fixed-size byte buffers for packet processing"
+repository = "https://github.com/anapaya/scion-sdk"
+keywords = ["SCION", "networking", "buffer", "pool"]
+categories = ["network-programming", "memory-management"]
+
+[lints]
+workspace = true

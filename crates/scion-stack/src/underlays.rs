@@ -15,10 +15,9 @@
 
 use std::{net, sync::Arc};
 
-use ana_gotatun::packet::PacketBufPool;
 use reqwest_connect_rpc::token_source::TokenSource;
 use sciparse::{address::ip_socket_addr::ScionSocketIpAddr, identifier::isd_asn::IsdAsn};
-use snap_tun::client::{PACKET_BUF_POOL_SIZE, SnapTunEndpoint};
+use snap_tun::client::SnapTunEndpoint;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use url::Url;
@@ -56,7 +55,6 @@ pub(crate) struct UnderlayStack {
     outbound_ip_resolver: Arc<dyn OutboundIpResolver>,
     snap_socket_config: SnapSocketConfig,
     snap_tunnel_manager: Option<SnapTunEndpoint>,
-    pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
 }
 
 impl UnderlayStack {
@@ -78,7 +76,6 @@ impl UnderlayStack {
             outbound_ip_resolver,
             snap_socket_config: default_snap_socket_config,
             snap_tunnel_manager,
-            pool: PacketBufPool::new(64),
         }
     }
 
@@ -155,7 +152,6 @@ impl UnderlayStack {
             snap_tunnel_manager,
             token_source.clone(),
             1024,
-            self.pool.clone(),
             self.snap_socket_config.crpc_client.clone(),
         )
         .await?;

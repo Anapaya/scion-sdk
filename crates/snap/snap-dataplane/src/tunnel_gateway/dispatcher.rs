@@ -15,20 +15,18 @@
 
 use std::net::SocketAddr;
 
-use ana_gotatun::packet::{Packet, WgData};
+use ana_gotatun::packet::WgData;
+use scion_sdk_buffer_pool::{BufferPool, PooledBuf};
 use sciparse::{core::view::View, packet::view::ScionPacketView};
 use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 use crate::{
     dispatcher::Dispatcher,
-    tunnel_gateway::{
-        gateway::{PACKET_BUF_SIZE, PacketPool},
-        metrics::TunnelGatewayDispatcherMetrics,
-    },
+    tunnel_gateway::{gateway::PACKET_BUF_SIZE, metrics::TunnelGatewayDispatcherMetrics},
 };
 
 const OUTBOUND_QUEUE_SIZE: usize = 1024;
-const BUFFER_POOL_INIT_SIZE: usize = 1024;
+const BUFFER_POOL_MAX_IDLE: usize = 1024;
 /// The largest SCION packet that fits into a datagram of the batch sender after encryption.
 const MAX_PACKET_LEN: usize = PACKET_BUF_SIZE - WgData::OVERHEAD;
 
@@ -36,11 +34,11 @@ const MAX_PACKET_LEN: usize = PACKET_BUF_SIZE - WgData::OVERHEAD;
 #[derive(Clone)]
 pub struct TunnelGatewayDispatcher {
     metrics: TunnelGatewayDispatcherMetrics,
-    pool: PacketPool,
+    pool: BufferPool,
     // The outbound queue contains the packets coming from the SCION network
     // headed towards the endhosts. The socket address is parsed out from the
     // packet and is redundant with the one indicated by the packet.
-    outbound_queue: Sender<(SocketAddr, Packet)>,
+    outbound_queue: Sender<(SocketAddr, PooledBuf)>,
 }
 
 impl TunnelGatewayDispatcher {
@@ -54,7 +52,7 @@ impl TunnelGatewayDispatcher {
     /// The separation is done due to the circular dependency between the
     /// different dispatchers.
     pub fn new(metrics: TunnelGatewayDispatcherMetrics) -> (Self, TunnelGatewayDispatcherReceiver) {
-        let pool = ana_gotatun::packet::PacketBufPool::new(BUFFER_POOL_INIT_SIZE);
+        let pool = BufferPool::new(PACKET_BUF_SIZE, BUFFER_POOL_MAX_IDLE);
         let (tx, rx) = channel(OUTBOUND_QUEUE_SIZE);
         let myself = Self {
             metrics,
@@ -103,10 +101,10 @@ impl Dispatcher for TunnelGatewayDispatcher {
             }
         };
 
-        let raw_bytes = packet.as_slice();
-        let mut pooled_packet = self.pool.get();
-        pooled_packet.as_mut()[..raw_bytes.len()].copy_from_slice(raw_bytes);
-        pooled_packet.truncate(raw_bytes.len());
+        let pooled_packet = self
+            .pool
+            .get_copy(packet.as_slice())
+            .expect("a packet of at most MAX_PACKET_LEN bytes fits into a pool buffer");
 
         match self.outbound_queue.try_send((sock_addr, pooled_packet)) {
             Ok(_) => {}
@@ -118,8 +116,8 @@ impl Dispatcher for TunnelGatewayDispatcher {
 
 /// This is the type that is plugged into the TunnelGateway.
 pub struct TunnelGatewayDispatcherReceiver {
-    pub(crate) pool: PacketPool,
-    pub(crate) outbound_queue: Receiver<(SocketAddr, Packet)>,
+    pub(crate) pool: BufferPool,
+    pub(crate) outbound_queue: Receiver<(SocketAddr, PooledBuf)>,
 }
 
 #[cfg(test)]

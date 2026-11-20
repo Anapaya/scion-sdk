@@ -26,6 +26,7 @@ use ana_gotatun::{
     x25519,
 };
 use prometheus::IntGauge;
+use scion_sdk_buffer_pool::{BufferPool, PooledBuf};
 use sciparse::{
     address::{addr::ScionAddr, host_addr::ScionHostAddr},
     core::{
@@ -62,8 +63,6 @@ pub(crate) const BATCH_SIZE: usize = 64;
 // Assuming a packet size of 1 KiB, 50*1024*1024 Bytes = 50 MiB ~= 500 Mbps.
 pub(crate) const PACKET_PER_SEC_LIMIT: u64 = 50 * 1024;
 
-pub(crate) type PacketPool = ana_gotatun::packet::PacketBufPool<PACKET_BUF_SIZE>;
-
 /// The tunnel gateway.
 pub struct TunnelGateway<A, D, O: ?Sized> {
     /// The socket shared by the server (which in our case is just handling
@@ -71,11 +70,11 @@ pub struct TunnelGateway<A, D, O: ?Sized> {
     socket: tokio::net::UdpSocket,
     static_server_secret: x25519::StaticSecret,
     authz: Arc<A>,
-    pool: PacketPool,
+    pool: BufferPool,
     /// The receiving end of the outbound queue, containing SCION packets
     /// dispatched to endhosts. The first entry of the pair is the socket
     /// address that the packet should be sent to.
-    outbound_queue: Receiver<(SocketAddr, Packet)>,
+    outbound_queue: Receiver<(SocketAddr, PooledBuf)>,
     dispatcher: Arc<D>,
     observer: Arc<O>,
     metrics: TunnelGatewayMetrics,
@@ -185,26 +184,26 @@ where
         );
         let server_task = async move {
             let mut send_to_network: VecDeque<WgKind> = Default::default();
-            let mut receiver: UdpBatchReceiver<BATCH_SIZE, PACKET_BUF_SIZE> =
-                match UdpBatchReceiver::new(&socket, &self.pool) {
-                    Ok(receiver) => receiver,
-                    Err(err) => {
-                        tracing::error!(err=?err, "could not initialize batched UDP receiver");
-                        return;
-                    }
-                };
-            let mut sender = match UdpBatchSender::<BATCH_SIZE, PACKET_BUF_SIZE>::new(&socket) {
-                Ok(sender) => sender,
+            let mut receiver: UdpBatchReceiver<BATCH_SIZE> = match UdpBatchReceiver::new(&socket) {
+                Ok(receiver) => receiver,
                 Err(err) => {
-                    tracing::error!(err=?err, "could not initialize batched UDP sender");
+                    tracing::error!(err=?err, "could not initialize batched UDP receiver");
                     return;
                 }
             };
+            let mut sender =
+                match UdpBatchSender::<Packet, BATCH_SIZE, PACKET_BUF_SIZE>::new(&socket) {
+                    Ok(sender) => sender,
+                    Err(err) => {
+                        tracing::error!(err=?err, "could not initialize batched UDP sender");
+                        return;
+                    }
+                };
             loop {
                 tokio::select! {
-                    recv_res = receiver.recv_batch(&socket, &self.pool, |in_pkt, from| {
+                    recv_res = receiver.recv_batch(&socket, |in_pkt, from| {
                         let handled = snaptun_srv.handle_incoming_packet_with_session(
-                            in_pkt,
+                            Packet::copy_from(&in_pkt[..]),
                             from,
                             &mut send_to_network,
                         );
@@ -273,11 +272,14 @@ where
                                             &mut target_buf,
                                         ) {
                                             Ok(n) => {
-                                                // XXX: `handle_outgoing_packet_with_session` allocates
-                                                // a new packet for the response (see comment in impl)
-                                                target_buf.truncate(n);
+                                                // XXX: This path allocates twice. `Packet::copy_from`
+                                                // copies the SCMP error, and ana-gotatun allocates a
+                                                // new buffer when it encrypts the packet.
                                                 if let Some(handled) = snaptun_srv
-                                                    .handle_outgoing_packet_with_session(target_buf, from)
+                                                    .handle_outgoing_packet_with_session(
+                                                        Packet::copy_from(&target_buf[..n]),
+                                                        from,
+                                                    )
                                                 {
                                                     metrics.to_endhost.count(n);
                                                     if let Some(out_pkt) = handled.network_packet {
@@ -334,7 +336,7 @@ where
                             self.observer.as_ref(),
                             &metrics,
                             &mut snaptun_srv,
-                            packet,
+                            Packet::copy_from(&packet[..]),
                             target,
                         ) {
                             Self::try_queue_batched_packet(
@@ -353,7 +355,7 @@ where
                                 self.observer.as_ref(),
                                 &metrics,
                                 &mut snaptun_srv,
-                                packet,
+                                Packet::copy_from(&packet[..]),
                                 target,
                             ) else {
                                 continue;
@@ -410,7 +412,7 @@ where
 
     fn try_flush_batch_log_err(
         socket: &UdpSocket,
-        sender: &mut UdpBatchSender<BATCH_SIZE, PACKET_BUF_SIZE>,
+        sender: &mut UdpBatchSender<Packet, BATCH_SIZE, PACKET_BUF_SIZE>,
         metrics: &TunnelGatewayMetrics,
     ) {
         let result = sender.try_flush_best_effort(socket);
@@ -430,7 +432,7 @@ where
 
     fn try_queue_batched_packet(
         socket: &UdpSocket,
-        sender: &mut UdpBatchSender<BATCH_SIZE, PACKET_BUF_SIZE>,
+        sender: &mut UdpBatchSender<Packet, BATCH_SIZE, PACKET_BUF_SIZE>,
         packet: Packet,
         target: SocketAddr,
         metrics: &TunnelGatewayMetrics,
@@ -479,7 +481,7 @@ where
         counter.inc();
     }
 
-    fn report_dispatch_queue_size(gauge: &IntGauge, queue: &Receiver<(SocketAddr, Packet)>) {
+    fn report_dispatch_queue_size(gauge: &IntGauge, queue: &Receiver<(SocketAddr, PooledBuf)>) {
         gauge.set(i64::try_from(queue.len()).unwrap_or(i64::MAX));
     }
 
@@ -487,7 +489,7 @@ where
         err: PacketPolicyError,
         local_addr: ScionHostAddr,
         dst_addr: ScionAddr,
-        target_buf: &mut Packet,
+        target_buf: &mut [u8],
     ) -> Result<usize, EncodeError> {
         let scmp_message = create_inbound_scmp_error(err);
         let scmp_packet_model = ScionScmpPacket::new(
@@ -554,7 +556,7 @@ mod tests {
     use scion_sdk_observability::metrics::registry::MetricsRegistry;
     use sciparse::{
         address::{addr::ScionAddr, host_addr::ScionHostAddr, socket_addr::ScionSocketAddr},
-        core::encode::WireEncode,
+        core::{convert::TryFromView, encode::WireEncode},
         identifier::isd_asn::IsdAsn as ProtoIsdAsn,
         packet::model::{ScionRawPacket, ScionUdpPacket},
         payload::ProtocolNumber,
@@ -1095,6 +1097,31 @@ mod tests {
         .await;
         // The gateway counts the drop and the SCMP error without a yield in between.
         assert_eq!(gateway.metrics.to_endhost.packets.get(), 1);
+
+        let reply = loop {
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(2), client_socket.recv_from(&mut buf))
+                    .await
+                    .expect("timeout waiting for the SCMP error")
+                    .unwrap();
+            let wg = Packet::copy_from(&buf[..len]).try_into_wg().unwrap();
+            if let TunnResult::WriteToTunnel(packet) = client.handle_incoming_packet(wg)
+                && !packet.is_empty()
+            {
+                break packet;
+            }
+        };
+        let (scmp, rest) = ScionScmpPacket::try_from_slice(&reply).unwrap();
+        assert!(
+            rest.is_empty(),
+            "the reply has {} bytes after the SCMP error",
+            rest.len()
+        );
+        let scmp::model::ScmpMessage::ParameterProblem(problem) = scmp.payload else {
+            panic!("expected a parameter problem, got {:?}", scmp.payload);
+        };
+        assert_eq!(problem.code, ScmpParameterProblemCode::InvalidSourceAddress);
+        assert_eq!(problem.get_offending_packet(), raw.as_slice());
     }
 
     /// A SCION/UDP packet that the tunnel gateway dispatcher accepts.

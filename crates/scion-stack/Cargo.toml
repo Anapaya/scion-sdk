@@ -15,7 +15,6 @@ categories = ["network-programming"]
 ignored = ["anapaya-aa-client"]
 
 [dependencies]
-ana-gotatun = { workspace = true }
 anapaya-ead-client = { workspace = true }
 anapaya-ead-models = { workspace = true }
 anyhow = { workspace = true }

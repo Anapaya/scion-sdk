@@ -26,17 +26,19 @@ use std::{
 
 use ana_gotatun::{
     noise::{Tunn, TunnResult, errors::WireGuardError, rate_limiter::RateLimiter},
-    packet::{Packet, PacketBufPool, WgKind},
+    packet::{Packet, WgData, WgKind},
     x25519::{self},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use scion_sdk_utils::backoff::ExponentialBackoff;
 use tokio::{select, task::JoinHandle, time::Interval};
 use tracing::instrument;
 use zerocopy::IntoBytes as _;
 
-use super::{PACKET_BUF_POOL_SIZE, TunnelGuard};
-use crate::udp_batch::{QueuePacketError, RecvBatchError, UdpBatchReceiver, UdpBatchSender};
+use super::TunnelGuard;
+use crate::udp_batch::{
+    MAX_UDP_PAYLOAD_SIZE, QueuePacketError, RecvBatchError, UdpBatchReceiver, UdpBatchSender,
+};
 
 const HANDSHAKE_RATE_LIMIT: u64 = 20;
 const RECEIVE_BATCH_SIZE: usize = 64;
@@ -123,11 +125,10 @@ struct SnapTunnelDriver {
     pub dataplane_address: SocketAddr,
     pub persistent_keepalive_seconds: Option<u16>,
     pub update_timers_interval: Interval,
-    pub packet_sender: async_channel::Sender<BytesMut>,
+    pub packet_sender: async_channel::Sender<Bytes>,
     pub local_sockaddr: Option<SocketAddr>,
-    pub pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
-    pub receiver: UdpBatchReceiver<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>,
-    pub sender: UdpBatchSender<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>,
+    pub receiver: UdpBatchReceiver<RECEIVE_BATCH_SIZE>,
+    pub sender: UdpBatchSender<Packet, RECEIVE_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE>,
     /// Shared with the [`SnapTunnel`] handle, which exposes it to the application.
     pub discarded_datagrams: Arc<AtomicU64>,
     /// Set when the driver stops. Shared with the [`SnapTunnel`] handle.
@@ -141,20 +142,14 @@ impl SnapTunnelDriver {
         underlay_socket: Arc<tokio::net::UdpSocket>,
         dataplane_address: SocketAddr,
         persistent_keepalive_seconds: Option<u16>,
-        packet_sender: async_channel::Sender<BytesMut>,
-        pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
+        packet_sender: async_channel::Sender<Bytes>,
     ) -> io::Result<Self> {
         let update_timers_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(250),
             Duration::from_millis(250),
         );
-        let receiver = UdpBatchReceiver::<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>::new(
-            underlay_socket.as_ref(),
-            &pool,
-        )?;
-        let sender = UdpBatchSender::<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>::new(
-            underlay_socket.as_ref(),
-        )?;
+        let receiver = UdpBatchReceiver::new(underlay_socket.as_ref())?;
+        let sender = UdpBatchSender::new(underlay_socket.as_ref())?;
         Ok(Self {
             tunn: Arc::new(Mutex::new(Self::create_tunn(
                 static_private.clone(),
@@ -172,7 +167,6 @@ impl SnapTunnelDriver {
             local_sockaddr: None,
             receiver,
             sender,
-            pool,
             discarded_datagrams: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
         })
@@ -187,7 +181,7 @@ impl SnapTunnelDriver {
     /// from the receive closure, which borrows the driver field by field.
     fn try_flush(
         socket: &tokio::net::UdpSocket,
-        sender: &mut UdpBatchSender<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>,
+        sender: &mut UdpBatchSender<Packet, RECEIVE_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE>,
         discarded_datagrams: &AtomicU64,
     ) {
         let _ = sender.try_flush_best_effort(socket);
@@ -197,7 +191,7 @@ impl SnapTunnelDriver {
     /// Flushes the send queue, waiting for the socket to become writable.
     async fn flush(
         socket: &tokio::net::UdpSocket,
-        sender: &mut UdpBatchSender<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>,
+        sender: &mut UdpBatchSender<Packet, RECEIVE_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE>,
         discarded_datagrams: &AtomicU64,
     ) -> io::Result<()> {
         let result = sender.flush(socket).await;
@@ -210,7 +204,7 @@ impl SnapTunnelDriver {
     /// Every flush goes through [`Self::try_flush`] or [`Self::flush`] so that no discard
     /// escapes this accounting.
     fn account_discarded_datagrams(
-        sender: &mut UdpBatchSender<RECEIVE_BATCH_SIZE, PACKET_BUF_POOL_SIZE>,
+        sender: &mut UdpBatchSender<Packet, RECEIVE_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE>,
         discarded_datagrams: &AtomicU64,
     ) {
         let discarded = sender.take_discarded_datagrams();
@@ -336,11 +330,11 @@ impl SnapTunnelDriver {
                     return Err(SnapTunnelDriverError::SendIoError(e));
                 }
             },
-            recv = self.receiver.recv_batch(&self.underlay_socket, &self.pool, |buf, sender_addr| {
+            recv = self.receiver.recv_batch(&self.underlay_socket, |buf, sender_addr| {
                 if sender_addr != self.dataplane_address {
                     return Ok(());
                 }
-                let Ok(wg) = buf.try_into_wg() else {
+                let Ok(wg) = Packet::copy_from(&buf[..]).try_into_wg() else {
                     tracing::debug!("received packet that is not a valid WireGuard packet, ignoring");
                     return Ok(());
                 };
@@ -419,9 +413,11 @@ impl SnapTunnelDriver {
                         }
                     }
                     TunnResult::WriteToTunnel(mut p) => {
-                        let buf = p.buf_mut().to_owned();
-                        if !buf.is_empty() {
-                            match self.packet_sender.try_send(buf) {
+                        // The packet is a copy of one datagram, so the payload keeps only the
+                        // memory of that datagram in use.
+                        let payload = std::mem::take(p.buf_mut()).freeze();
+                        if !payload.is_empty() {
+                            match self.packet_sender.try_send(payload) {
                                 Ok(()) => {}
                                 Err(async_channel::TrySendError::Full(_)) => {
                                     tracing::debug!("receive channel is full, dropping packet");
@@ -524,7 +520,7 @@ pub enum SnapTunnelReceiveError {
     ReceiveQueueClosed,
 }
 
-type RecvFuture = Pin<Box<dyn Future<Output = Result<BytesMut, async_channel::RecvError>> + Send>>;
+type RecvFuture = Pin<Box<dyn Future<Output = Result<Bytes, async_channel::RecvError>> + Send>>;
 
 /// A SNAP tunnel connection.
 ///
@@ -538,7 +534,7 @@ pub struct SnapTunnel {
     underlay_socket: Arc<tokio::net::UdpSocket>,
     dataplane_address: SocketAddr,
     local_sockaddr: SocketAddr,
-    receive_queue: async_channel::Receiver<BytesMut>,
+    receive_queue: async_channel::Receiver<Bytes>,
     /// Stored receive future for poll_recv. Protected by Mutex for interior mutability.
     recv_future: Mutex<Option<RecvFuture>>,
     /// Tasks that drives the SNAP tunnel.
@@ -555,16 +551,21 @@ impl Drop for SnapTunnel {
 }
 
 impl SnapTunnel {
+    /// The longest payload that [`Self::send`] and [`Self::try_send`] accept. The payload and the
+    /// WireGuard overhead fit into one UDP datagram on IPv4.
+    pub const MAX_PAYLOAD_LEN: usize = MAX_UDP_PAYLOAD_SIZE - WgData::OVERHEAD;
+
     /// Creates a new SNAP tunnel and waits for the handshake to complete.
     ///
     /// # Arguments
     ///
+    /// * `guard` - Keeps the control plane of the tunnel registered while the tunnel exists
     /// * `static_private` - The client's static private key
     /// * `peer_public` - The server's static public key (needed for handshake)
-    /// * `rate_limiter` - Rate limiter for the tunnel
     /// * `underlay_socket` - UDP socket for sending/receiving packets
     /// * `dataplane_address` - Address of the remote server
     /// * `receive_queue_capacity` - Capacity of the receive queue
+    /// * `persistent_keepalive_seconds` - Period of the keepalive that the tunnel sends
     pub(super) async fn new(
         guard: TunnelGuard,
         static_private: x25519::StaticSecret,
@@ -573,7 +574,6 @@ impl SnapTunnel {
         dataplane_address: SocketAddr,
         receive_queue_capacity: usize,
         persistent_keepalive_seconds: Option<u16>,
-        pool: PacketBufPool<PACKET_BUF_POOL_SIZE>,
     ) -> Result<Self, SnapTunnelDriverError> {
         let (packet_sender, packet_receiver) = async_channel::bounded(receive_queue_capacity);
         let mut driver = SnapTunnelDriver::new(
@@ -583,7 +583,6 @@ impl SnapTunnel {
             dataplane_address,
             persistent_keepalive_seconds,
             packet_sender,
-            pool.clone(),
         )?;
         let socket_addr = driver.initiate_connection().await?;
         Ok(Self {
@@ -603,24 +602,20 @@ impl SnapTunnel {
     /// Send a packet to the remote server.
     ///
     /// While a handshake is in progress the packet is queued and sent when the handshake
-    /// completes. Fails with `io::ErrorKind::ConnectionReset` once the tunnel is closed.
-    #[instrument(name = "st-client", skip_all, fields(socket_addr= ?self.local_sockaddr, payload_len= packet.len()))]
-    pub async fn send(&self, packet: Packet) -> io::Result<()> {
+    /// completes. Fails with `io::ErrorKind::ConnectionReset` once the tunnel is closed, and with
+    /// `io::ErrorKind::InvalidInput` if the payload is longer than [`Self::MAX_PAYLOAD_LEN`] bytes.
+    #[instrument(name = "st-client", skip_all, fields(socket_addr= ?self.local_sockaddr, payload_len= payload.len()))]
+    pub async fn send(&self, payload: &[u8]) -> io::Result<()> {
         if self.is_closed() {
             return Err(closed_error());
         }
+        let packet = Self::packet_of(payload)?;
         let encapsulated_packet = self.tunn.lock().unwrap().handle_outgoing_packet(packet);
         match encapsulated_packet {
             Some(wg) => {
-                let bytes = match wg {
-                    WgKind::HandshakeInit(p) => p.into_bytes(),
-                    WgKind::HandshakeResp(p) => p.into_bytes(),
-                    WgKind::CookieReply(p) => p.into_bytes(),
-                    WgKind::Data(p) => p.into_bytes(),
-                };
                 tracing::trace!(dataplane_address=?self.dataplane_address, "sending packet");
                 self.underlay_socket
-                    .send_to(bytes.as_bytes(), self.dataplane_address)
+                    .send_to(to_bytes(wg).as_bytes(), self.dataplane_address)
                     .await?;
                 Ok(())
             }
@@ -636,23 +631,19 @@ impl SnapTunnel {
 
     /// Try to send a packet to the remote server. Returns error of try_send_to.
     ///
-    /// Fails with `io::ErrorKind::ConnectionReset` once the tunnel is closed.
-    #[instrument(name = "st-client", skip_all, fields(socket_addr= ?self.local_sockaddr, payload_len= packet.len()))]
-    pub fn try_send(&self, packet: Packet) -> io::Result<()> {
+    /// Fails with `io::ErrorKind::ConnectionReset` once the tunnel is closed, and with
+    /// `io::ErrorKind::InvalidInput` if the payload is longer than [`Self::MAX_PAYLOAD_LEN`] bytes.
+    #[instrument(name = "st-client", skip_all, fields(socket_addr= ?self.local_sockaddr, payload_len= payload.len()))]
+    pub fn try_send(&self, payload: &[u8]) -> io::Result<()> {
         if self.is_closed() {
             return Err(closed_error());
         }
+        let packet = Self::packet_of(payload)?;
         match self.tunn.lock().unwrap().handle_outgoing_packet(packet) {
             Some(wg) => {
-                let bytes = match wg {
-                    WgKind::HandshakeInit(p) => p.into_bytes(),
-                    WgKind::HandshakeResp(p) => p.into_bytes(),
-                    WgKind::CookieReply(p) => p.into_bytes(),
-                    WgKind::Data(p) => p.into_bytes(),
-                };
                 tracing::trace!(dataplane_address=?self.dataplane_address, "trying to send packet");
                 self.underlay_socket
-                    .try_send_to(bytes.as_bytes(), self.dataplane_address)?;
+                    .try_send_to(to_bytes(wg).as_bytes(), self.dataplane_address)?;
                 Ok(())
             }
             None => {
@@ -664,12 +655,27 @@ impl SnapTunnel {
         }
     }
 
+    /// Copies `payload` into a new packet.
+    fn packet_of(payload: &[u8]) -> io::Result<Packet> {
+        if payload.len() > Self::MAX_PAYLOAD_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the payload has {} bytes, but the maximum is {} bytes",
+                    payload.len(),
+                    Self::MAX_PAYLOAD_LEN
+                ),
+            ));
+        }
+        Ok(Packet::copy_from(payload))
+    }
+
     /// Receive a packet from the remote server.
     ///
     /// Fails with [`SnapTunnelReceiveError::ReceiveQueueClosed`] once the tunnel is closed.
     pub async fn recv(&self) -> Result<Bytes, SnapTunnelReceiveError> {
         match self.receive_queue.recv().await {
-            Ok(packet) => Ok(packet.into()),
+            Ok(packet) => Ok(packet),
             Err(_) => Err(SnapTunnelReceiveError::ReceiveQueueClosed),
         }
     }
@@ -679,7 +685,7 @@ impl SnapTunnel {
     /// Returns `Ok(None)` if no packet is currently available.
     pub fn try_recv(&self) -> Result<Option<Bytes>, SnapTunnelReceiveError> {
         match self.receive_queue.try_recv() {
-            Ok(packet) => Ok(Some(packet.into())),
+            Ok(packet) => Ok(Some(packet)),
             Err(async_channel::TryRecvError::Empty) => Ok(None),
             Err(async_channel::TryRecvError::Closed) => {
                 Err(SnapTunnelReceiveError::ReceiveQueueClosed)
@@ -707,7 +713,7 @@ impl SnapTunnel {
             std::task::Poll::Ready(Ok(packet)) => {
                 // Clear the future so a new one is created on next poll
                 *fut_guard = None;
-                std::task::Poll::Ready(Ok(packet.into()))
+                std::task::Poll::Ready(Ok(packet))
             }
             std::task::Poll::Ready(Err(_)) => {
                 tracing::trace!("receive queue closed, returning error");
@@ -916,5 +922,68 @@ mod tests {
             first < second && second < third,
             "{first:?} {second:?} {third:?}"
         );
+    }
+
+    #[test]
+    fn packet_of_rejects_a_payload_that_does_not_fit_into_a_datagram() {
+        let packet = SnapTunnel::packet_of(&[0xab; SnapTunnel::MAX_PAYLOAD_LEN]).unwrap();
+        assert_eq!(packet.len(), SnapTunnel::MAX_PAYLOAD_LEN);
+
+        let error = SnapTunnel::packet_of(&[0xab; SnapTunnel::MAX_PAYLOAD_LEN + 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Without a session, the tunnel queues a payload until the handshake completes. Then the
+    /// driver puts the encrypted payload into its batch sender. The sender accepts the datagram of
+    /// the longest payload and rejects the datagram of a payload that is one byte longer.
+    #[tokio::test]
+    async fn the_sender_accepts_the_longest_payload_after_a_handshake() {
+        let client_static = x25519::StaticSecret::from([1u8; 32]);
+        let server_static = x25519::StaticSecret::from([2u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_static);
+        let client_addr = addr("127.0.0.1:1000");
+        let server_addr = addr("127.0.0.1:2000");
+        let mut client =
+            SnapTunnelDriver::create_tunn(client_static.clone(), server_public, server_addr, None);
+        let mut server = Tunn::new(
+            server_static,
+            x25519::PublicKey::from(&client_static),
+            None,
+            None,
+            0,
+            Arc::new(RateLimiter::new(&server_public, HANDSHAKE_RATE_LIMIT)),
+            client_addr,
+        );
+
+        let longest = SnapTunnel::packet_of(&[0xab; SnapTunnel::MAX_PAYLOAD_LEN]).unwrap();
+        let Some(init @ WgKind::HandshakeInit(_)) = client.handle_outgoing_packet(longest) else {
+            panic!("expected a handshake initiation");
+        };
+        let too_long = Packet::copy_from(&[0xab; SnapTunnel::MAX_PAYLOAD_LEN + 1][..]);
+        assert!(client.handle_outgoing_packet(too_long).is_none());
+
+        let TunnResult::WriteToNetwork(response) = server.handle_incoming_packet(init) else {
+            panic!("expected a handshake response");
+        };
+        assert!(matches!(
+            client.handle_incoming_packet(response),
+            TunnResult::WriteToNetwork(_)
+        ));
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut sender =
+            UdpBatchSender::<Packet, RECEIVE_BATCH_SIZE, MAX_UDP_PAYLOAD_SIZE>::new(&socket)
+                .unwrap();
+        let mut queued = client.get_queued_packets();
+
+        let longest = to_bytes(queued.next().expect("the longest payload is queued"));
+        assert_eq!(longest.len(), MAX_UDP_PAYLOAD_SIZE);
+        assert!(sender.try_queue_packet(longest, server_addr).is_ok());
+
+        let too_long = to_bytes(queued.next().expect("the longer payload is queued"));
+        assert!(matches!(
+            sender.try_queue_packet(too_long, server_addr),
+            Err(QueuePacketError::PacketTooLarge { .. })
+        ));
     }
 }

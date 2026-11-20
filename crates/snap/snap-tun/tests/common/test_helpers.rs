@@ -16,7 +16,6 @@ use std::{sync::Arc, time::Duration};
 
 use ana_gotatun::{
     noise::rate_limiter::RateLimiter,
-    packet::Packet,
     x25519::{self, PublicKey},
 };
 use bytes::BytesMut;
@@ -33,7 +32,7 @@ use super::{
 };
 
 /// Build a test SCION packet with the given payload
-pub fn build_test_scion_packet(payload: &[u8]) -> Packet {
+pub fn build_test_scion_packet(payload: &[u8]) -> BytesMut {
     let packet = ScionUdpPacket::new(
         "[1-ff00:0:100,10.0.0.1]:1234".parse().unwrap(),
         "[1-ff00:0:101,10.0.0.2]:1235".parse().unwrap(),
@@ -45,7 +44,7 @@ pub fn build_test_scion_packet(payload: &[u8]) -> Packet {
     bytes.resize(required_size, 0);
     packet.try_encode(&mut bytes).unwrap();
 
-    Packet::from_bytes(bytes)
+    bytes
 }
 
 /// Running server harness with task handle for cleanup
