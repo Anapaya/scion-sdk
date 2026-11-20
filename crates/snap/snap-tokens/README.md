@@ -1,1 +1,1 @@
-AuthN/AuthZ tokens used in the SNAP transport underlay for SCION
+AuthN/AuthZ tokens used in the SNAP transport underlay

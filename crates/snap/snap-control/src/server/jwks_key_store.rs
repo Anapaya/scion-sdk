@@ -117,6 +117,10 @@ impl JwksKeyStore {
     ///   Use a very large value to disable periodic refreshing and rely solely on demand-driven
     ///   fetches via [`await_key`](JwksKeyStore::await_key).
     /// * `cancellation_token` — signals the background worker to exit gracefully.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process has no rustls crypto provider installed.
     pub fn new(
         jwks_url: Url,
         refresh_interval: Duration,

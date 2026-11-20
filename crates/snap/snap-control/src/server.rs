@@ -24,20 +24,19 @@ use endhost_api_models::{
 use http::{Method, StatusCode, header};
 use scion_sdk_observability::info_trace_layer;
 use sciparse::identifier::isd_asn::IsdAsn;
+use snap_control_models::SnapDataPlaneResolver;
 use tower::{ServiceBuilder, timeout::TimeoutLayer};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 
 use crate::{
-    api::crpc::{
-        model::{SnapDataPlaneResolver, SnapTunIdentityRegistry},
-        nest_crpc_api,
-    },
-    model::UnderlayDiscovery,
+    api::crpc::nest_crpc_api,
     pg_wap::crpc::model::ControlServiceAPIHandler,
     server::{
         auth::AuthMiddlewareLayer,
+        identity_registry::SnapTunIdentityRegistry,
         metrics::{Metrics, PrometheusMiddlewareLayer},
+        underlays::UnderlayDiscovery,
     },
 };
 
@@ -47,6 +46,7 @@ pub mod jwks_key_store;
 pub mod metrics;
 pub mod state;
 pub mod token_verifier;
+pub mod underlays;
 
 pub use token_verifier::SnapTokenVerifier;
 
@@ -209,6 +209,7 @@ mod tests {
     use endhost_api_models::SegmentsError;
     use scion_sdk_observability::metrics::registry::MetricsRegistry;
     use sciparse::segment::SegmentsPage;
+    use snap_control_models::SnapDataPlane;
     use snap_tokens::{
         AnyClaims,
         v0::{dummy_snap_token, insecure_const_snap_token_key_pair},
@@ -217,12 +218,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        api::crpc::model::SnapDataPlane,
-        model::{SnapUnderlay, UdpUnderlay},
         pg_wap::crpc::model::{
             AuthorizeTargetsError, AuthorizeTargetsRequest, AuthorizeTargetsResponse,
             ResolveDomainError, ResolveDomainRequest, ResolveDomainResponse,
         },
+        server::underlays::{SnapUnderlay, UdpUnderlay},
     };
 
     const LIST_UNDERLAYS: &str = "/scion.endhost.v1.UnderlayService/ListUnderlays";

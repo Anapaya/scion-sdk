@@ -26,8 +26,8 @@ use pem::Pem;
 use sciparse::identifier::isd_asn::IsdAsn;
 use serde::{Deserialize, Serialize};
 use snap_control::{
-    api::crpc::model::{SnapDataPlane, SnapDataPlaneResolver},
-    model::{SnapUnderlay, UdpUnderlay, UnderlayDiscovery},
+    models::{SnapDataPlane, SnapDataPlaneResolver},
+    server::underlays::{SnapUnderlay, UdpUnderlay, UnderlayDiscovery},
 };
 use snap_dataplane::state::Id;
 use url::Url;
@@ -211,8 +211,7 @@ impl SnapDataPlaneResolver for SnapResolverHandle {
     fn get_data_plane_address(
         &self,
         _endhost_ip: std::net::IpAddr,
-    ) -> Result<snap_control::api::crpc::model::SnapDataPlane, (http::StatusCode, anyhow::Error)>
-    {
+    ) -> Result<SnapDataPlane, (http::StatusCode, anyhow::Error)> {
         let public_key = {
             let root_secret = self.system_state.root_secret();
             let key = root_secret.derive_from_iter(vec![

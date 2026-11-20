@@ -1,0 +1,23 @@
+[package]
+name = "snap-control-client"
+version = "0.9.0"
+edition.workspace = true
+authors = ["Anapaya & contributors"]
+license = "Apache-2.0"
+description = "Client of the SNAP control plane API"
+repository = "https://github.com/anapaya/scion-sdk"
+keywords = ["SCION", "networking"]
+categories = ["network-programming"]
+
+[dependencies]
+async-trait = { workspace = true }
+endhost-api-client = { workspace = true }
+reqwest = { workspace = true }
+reqwest-connect-rpc = { workspace = true }
+snap-control-models = { workspace = true }
+snap-tun = { workspace = true }
+url = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[lints]
+workspace = true

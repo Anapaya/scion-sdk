@@ -59,6 +59,8 @@ scion-protobuf = { path = "crates/libs/scion-protobuf", version = "0.9.0" }
 sciparse = { path = "crates/libs/sciparse", version = "0.9.0" }
 
 snap-control = { path = "crates/snap/snap-control", version = "0.9.0" }
+snap-control-client = { path = "crates/snap/snap-control-client", version = "0.9.0" }
+snap-control-models = { path = "crates/snap/snap-control-models", version = "0.9.0" }
 snap-dataplane = { path = "crates/snap/snap-dataplane", version = "0.9.0" }
 snap-tokens = { path = "crates/snap/snap-tokens", version = "0.9.0" }
 snap-tun = { path = "crates/snap/snap-tun", version = "0.9.0" }

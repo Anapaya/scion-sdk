@@ -22,8 +22,6 @@ use std::{
 use snap_tokens::AnyClaims;
 use snap_tun::server::SnapTunAuthorization;
 
-use crate::api::crpc::model::SnapTunIdentityRegistry;
-
 type Identity = [u8; 32];
 static UNIT_SESSION_DATA: LazyLock<Arc<()>> = LazyLock::new(|| Arc::new(()));
 
@@ -204,6 +202,40 @@ impl SnapTunAuthorization for IdentityRegistry {
     fn is_authorized(&self, now: Instant, identity: &Identity) -> Option<Arc<Self::SessionData>> {
         self.state.load().is_authorized(now, identity)
     }
+}
+
+/// Registers the static identities of SNAPtun clients for the control plane server.
+pub trait SnapTunIdentityRegistry: Send + Sync {
+    /// Registers a static identity for a SNAPtun connection.
+    ///
+    /// No code uses `psk_share` yet.
+    ///
+    /// # Return value
+    ///
+    /// Returns true if the registration is new, otherwise false.
+    // TODO: Return the PSK share of the server.
+    fn register(
+        &self,
+        now: Instant,
+        // The key that stores the identity. Each identity has at most one key.
+        key: &str,
+        // The static identity of the client.
+        initiator_identity: [u8; 32],
+        // The PSK share used to establish a shared secret with the server.
+        psk_share: Option<[u8; 32]>,
+        // The time for which the registration stays valid. The caller takes it from the expiry
+        // of the SNAP token.
+        lifetime: Duration,
+        // The verified token claims associated with this registration.
+        claims: &AnyClaims,
+    ) -> anyhow::Result<bool>;
+
+    /// Removes registrations whose authorization lifetime has expired.
+    ///
+    /// Implementations must evict expired registrations here. The control
+    /// plane server calls this periodically to enforce authorization
+    /// liveness for active SNAP identities.
+    fn remove_expired(&self, now: Instant);
 }
 
 #[cfg(test)]

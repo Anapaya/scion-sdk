@@ -23,7 +23,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use anapaya_ead_client::client::{CrpcEndhostApiDiscoveryClient, EndhostApiDiscoveryClient};
 use anapaya_ead_models::{EndhostApiGroup, EndhostApiInfo};
-use snap_control::reexport::TokenSource;
+use reqwest_connect_rpc::token_source::TokenSource;
 use url::Url;
 
 /// Explicit re-exports of the Endhost API discovery models used by this module's public API.

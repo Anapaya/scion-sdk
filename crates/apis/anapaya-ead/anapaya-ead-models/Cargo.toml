@@ -10,7 +10,7 @@ keywords = ["SCION", "networking"]
 
 [features]
 # The generated protobuf-JSON impls need serde, so they share the protobuf gate.
-protobuf = ["buffa", "serde"]
+protobuf = ["dep:buffa", "dep:serde"]
 default = ["protobuf"]
 
 [dependencies]

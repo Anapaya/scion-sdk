@@ -91,6 +91,14 @@ fn main() -> anyhow::Result<()> {
         }
         .into(),
         BuffaCompileConfig {
+            name: "snap-control-models",
+            generate_connectrpc: false,
+            out_dir: "crates/snap/snap-control-models/src/proto",
+            proto_dirs: vec!["crates/snap/snap-control-models/protobuf"],
+            extern_includes: vec![],
+        }
+        .into(),
+        BuffaCompileConfig {
             name: "snap-control",
             generate_connectrpc: false,
             out_dir: "crates/snap/snap-control/src/proto",

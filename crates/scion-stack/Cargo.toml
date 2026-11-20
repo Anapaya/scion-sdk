@@ -33,7 +33,7 @@ scc = { workspace = true }
 scion-quic = { workspace = true }
 scion-sdk-utils = { workspace = true }
 sciparse = { workspace = true }
-snap-control = { workspace = true }
+snap-control-client = { workspace = true }
 snap-tun = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
@@ -56,7 +56,9 @@ hickory-server = { workspace = true }
 http = { workspace = true }
 mockall = { workspace = true }
 ntest = { workspace = true }
-pocketscion = { workspace = true }
+# No version: snap-control depends on this crate, and cargo publish drops
+# version-less dev-dependencies, which breaks the cycle.
+pocketscion = { path = "../pocketscion" }
 rand = { workspace = true }
 rcgen = { workspace = true }
 scion-h3-axum = { workspace = true }

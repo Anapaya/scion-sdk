@@ -14,15 +14,10 @@
 //! SNAP control plane library.
 
 pub mod api;
-pub mod client;
-pub mod model;
 pub mod pg_wap;
 pub mod server;
 
 #[allow(missing_docs)]
 pub mod proto;
 
-/// Re-exported dependencies.
-pub mod reexport {
-    pub use reqwest_connect_rpc::token_source::*;
-}
+pub use snap_control_models as models;

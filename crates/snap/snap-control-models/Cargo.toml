@@ -1,0 +1,28 @@
+[package]
+name = "snap-control-models"
+version = "0.9.0"
+edition.workspace = true
+authors = ["Anapaya & contributors"]
+license = "Apache-2.0"
+description = "Wire contract of the SNAP control plane API"
+repository = "https://github.com/anapaya/scion-sdk"
+keywords = ["SCION", "networking"]
+categories = ["network-programming"]
+
+[features]
+# The generated protobuf-JSON impls need serde, so they share the protobuf gate.
+protobuf = ["dep:buffa", "dep:serde"]
+default = ["protobuf"]
+
+[dependencies]
+anyhow = { workspace = true }
+http = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+x25519-dalek = { workspace = true }
+
+buffa = { workspace = true, features = ["json"], optional = true }
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

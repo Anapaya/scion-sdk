@@ -4,7 +4,7 @@ version = "0.9.0"
 edition.workspace = true
 authors = ["Anapaya & contributors"]
 license = "Apache-2.0"
-description = "Control plane implementation of the SNAP transport underlay for SCION"
+description = "Control plane implementation of the SNAP transport underlay"
 repository = "https://github.com/anapaya/scion-sdk"
 keywords = ["SCION", "networking"]
 categories = ["network-programming"]
@@ -37,14 +37,13 @@ x25519-dalek = { workspace = true }
 # Local dependencies}
 axum-connect-rpc = { workspace = true }
 endhost-api = { workspace = true }
-endhost-api-client = { workspace = true }
 endhost-api-models = { workspace = true }
-reqwest-connect-rpc = { workspace = true }
 scion-protobuf = { workspace = true }
 scion-sdk-observability = { workspace = true }
 scion-sdk-token-validator = { workspace = true }
 scion-sdk-utils = { workspace = true }
 sciparse = { workspace = true }
+snap-control-models = { workspace = true }
 snap-tokens = { workspace = true }
 snap-tun = { workspace = true }
 

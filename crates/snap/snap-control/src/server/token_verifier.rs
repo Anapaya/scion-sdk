@@ -241,6 +241,9 @@ mod tests {
             .parse()
             .unwrap();
         let (_, static_key) = insecure_const_snap_token_key_pair();
+
+        // `JwksKeyStore::new` panics without a rustls crypto provider.
+        scion_sdk_utils::rustls::select_ring_crypto_provider();
         let store = JwksKeyStore::new(url, Duration::from_secs(3600), CancellationToken::new());
         SnapTokenVerifier::new(static_key).with_jwks_store(Arc::new(store))
     }

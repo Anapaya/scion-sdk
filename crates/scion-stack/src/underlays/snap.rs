@@ -21,7 +21,7 @@ use reqwest_connect_rpc::token_source::TokenSource;
 use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr, core::view::View, packet::view::ScionRawPacketView,
 };
-use snap_control::client::{ControlPlaneApi as _, CrpcSnapControlClient};
+use snap_control_client::client::{ControlPlaneApi as _, CrpcSnapControlClient};
 use snap_tun::client::{PACKET_BUF_POOL_SIZE, SnapTunEndpoint, SnapTunnel};
 use tokio::{net::UdpSocket, task::JoinHandle};
 use url::Url;
