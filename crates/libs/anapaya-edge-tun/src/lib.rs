@@ -27,5 +27,6 @@ pub mod fragmenting;
 /// Protobuf definitions
 #[allow(missing_docs)]
 pub mod proto;
+mod socket;
 /// High-level edge-tun client tunnel orchestration.
 pub mod tunnel;

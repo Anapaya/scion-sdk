@@ -171,6 +171,7 @@
 //! ```
 
 pub mod builder;
+mod failover_client;
 pub mod scmp_handler;
 pub mod socket;
 
@@ -202,6 +203,7 @@ use crate::{
         policy::PathPolicy,
     },
     stack::{
+        failover_client::FailoverEndhostApiClient,
         scmp_handler::{ScmpErrorHandler, ScmpErrorReceiver},
         socket::SendErrorReceiver,
     },
@@ -213,31 +215,32 @@ use crate::{
 /// The SCION stack abstracts over the underlay stack that is used for the underlying
 /// transport.
 pub struct ScionStack {
-    endhost_api: Option<Url>,
+    endhost_api_client: Option<Arc<FailoverEndhostApiClient>>,
     default_segment_fetcher: Arc<dyn SegmentFetcher>,
     underlay: Arc<dyn DynUnderlayStack>,
     scmp_error_receivers: Subscribers<dyn ScmpErrorReceiver>,
     send_error_receivers: Subscribers<dyn SendErrorReceiver>,
 }
 
-// Intentionally shows only the endhost API URL; the underlay/fetcher/receivers are not `Debug`.
+// Intentionally shows only the currently used endhost API URL; the underlay/fetcher/receivers are
+// not `Debug`.
 #[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for ScionStack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScionStack")
-            .field("endhost_api", &self.endhost_api)
+            .field("endhost_api", &self.endhost_api())
             .finish()
     }
 }
 
 impl ScionStack {
     pub(crate) fn new(
-        endhost_api: Option<Url>,
+        endhost_api_client: Option<Arc<FailoverEndhostApiClient>>,
         default_segment_fetcher: Arc<dyn SegmentFetcher>,
         underlay: Arc<dyn DynUnderlayStack>,
     ) -> Self {
         Self {
-            endhost_api,
+            endhost_api_client,
             default_segment_fetcher,
             underlay,
             scmp_error_receivers: Subscribers::new(),
@@ -431,9 +434,27 @@ impl ScionStack {
         self.underlay.local_ases()
     }
 
-    /// Get the currently selected endhost API URL, if any.
+    /// Get the URL of the endhost API that the stack uses now, if any.
+    ///
+    /// The stack sends its requests for underlays and path segments to this endhost API first. The
+    /// stack changes to another endhost API from [`Self::endhost_apis`] when this endhost API fails
+    /// or is slower than the failover timeout, and the other endhost API answers first (see
+    /// [`ScionStackBuilder::with_endhost_api_failover_timeout`]).
     pub fn endhost_api(&self) -> Option<Url> {
-        self.endhost_api.clone()
+        self.endhost_api_client
+            .as_ref()
+            .map(|client| client.current_url().clone())
+    }
+
+    /// Get the URLs of all endhost APIs that the stack can use.
+    ///
+    /// The stack can use the endhost APIs of the group that it selected at build time. The list is
+    /// empty if the stack has no endhost API.
+    pub fn endhost_apis(&self) -> Vec<Url> {
+        self.endhost_api_client
+            .as_ref()
+            .map(|client| client.urls().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Creates a path manager with default configuration.

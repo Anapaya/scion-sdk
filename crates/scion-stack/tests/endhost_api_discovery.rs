@@ -23,7 +23,10 @@ use pocketscion::{
     network::scion::util::test_helper::test_topology, runtime::builder::PocketScionRuntimeBuilder,
     state::PocketScionState,
 };
-use scion_stack::{ea_source::StaticEndhostApiDiscovery, stack::ScionStackBuilder};
+use scion_stack::{
+    ea_source::{StaticEndhostApiDiscovery, StaticEndhostApis},
+    stack::ScionStackBuilder,
+};
 use sciparse::identifier::isd_asn::IsdAsn;
 use snap_tokens::v0::dummy_snap_token;
 use url::Url;
@@ -64,16 +67,7 @@ async fn should_successfully_connect_with_endhost_api_discovery() -> anyhow::Res
         .endhost_api_discovery_addr(endhost_api_discovery_id)
         .context("getting endhost api discovery address")?;
 
-    let url = match ead_addr {
-        SocketAddr::V4(addr) => {
-            Url::parse(&format!("http://{}", addr))
-                .expect("It is safe to format a SocketAddr as a URL")
-        }
-        SocketAddr::V6(addr) => {
-            Url::parse(&format!("http://[{}]:{}", addr.ip(), addr.port()))
-                .expect("It is safe to format a SocketAddr as a URL")
-        }
-    };
+    let url = http_url(ead_addr);
 
     // Setup server
     let server_stack = ScionStackBuilder::new()
@@ -124,4 +118,67 @@ async fn should_successfully_connect_with_endhost_api_discovery() -> anyhow::Res
     assert_eq!(recv_buf, random_message, "Message mismatch");
 
     Ok(())
+}
+
+/// The stack fails over between all endhost APIs of the group that it selected, also the ones
+/// that discovery did not probe.
+#[tokio::test]
+#[timeout(10_000)]
+async fn the_stack_can_use_every_endhost_api_of_the_selected_group() -> anyhow::Result<()> {
+    scion_sdk_utils::rustls::select_ring_crypto_provider();
+    let ia = IsdAsn::from_str("1-1")?;
+
+    let mut state = PocketScionState::new(Utc::now());
+    state.set_topology(test_topology().expect("creating test topology"));
+    state.add_snap(ia)?;
+    let ids: Vec<_> = (0..3).map(|_| state.add_endhost_api(vec![ia])).collect();
+
+    let ps = PocketScionRuntimeBuilder::new()
+        .with_system_state(state)
+        .start()
+        .await
+        .context("starting runtime")?;
+
+    let mut urls = Vec::new();
+    for id in ids {
+        let addr = ps
+            .endhost_api_addr(id)
+            .context("getting endhost api address")?;
+        urls.push(http_url(addr));
+    }
+
+    // Discovery probes one endhost API of the group.
+    let stack = ScionStackBuilder::new()
+        .with_endhost_api_discovery_source(StaticEndhostApis::new().add_group(urls.clone()))
+        .with_anapaya_ead_apis_per_group(1)
+        .with_auth_token(dummy_snap_token())
+        .build()
+        .await?;
+
+    let selected = stack
+        .endhost_api()
+        .context("the stack has an endhost API")?;
+    assert!(urls.contains(&selected), "{selected} is not in the group");
+    let mut usable = stack.endhost_apis();
+    usable.sort();
+    urls.sort();
+    assert_eq!(
+        usable, urls,
+        "the stack can use every endhost API of the group"
+    );
+
+    Ok(())
+}
+
+fn http_url(addr: SocketAddr) -> Url {
+    match addr {
+        SocketAddr::V4(addr) => {
+            Url::parse(&format!("http://{addr}"))
+                .expect("It is safe to format a SocketAddr as a URL")
+        }
+        SocketAddr::V6(addr) => {
+            Url::parse(&format!("http://[{}]:{}", addr.ip(), addr.port()))
+                .expect("It is safe to format a SocketAddr as a URL")
+        }
+    }
 }

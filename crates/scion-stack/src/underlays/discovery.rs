@@ -210,22 +210,18 @@ impl UnderlayDiscovery for PeriodicUnderlayDiscovery {
 }
 
 impl PeriodicUnderlayDiscovery {
-    /// Creates a new periodic underlay discovery.
-    /// Does an initial underlay discovery and returns an error if it fails.
-    pub(crate) async fn new(
+    /// Creates a periodic underlay discovery that starts with the `initial` underlays.
+    ///
+    /// A background task gets the underlays from `api_client` again after each `fetch_interval`.
+    pub(crate) fn new(
         api_client: Arc<dyn EndhostApiClient>,
+        initial: DiscoveredUnderlays,
         fetch_interval: Duration,
         backoff: ExponentialBackoff,
-    ) -> Result<Self, CrpcClientError> {
-        let (initial_underlays, initial_udp_underlay_next_hops) =
-            discover_underlays(&api_client).await?;
-        tracing::debug!(
-            underlays=?initial_underlays,
-            "Successfully discovered initial underlays"
-        );
+    ) -> Self {
         let inner = Arc::new(PeriodicUnderlayDiscoveryInner {
-            underlays: ArcSwap::new(Arc::new(initial_underlays)),
-            udp_underlay_next_hops: ArcSwap::new(Arc::new(initial_udp_underlay_next_hops)),
+            underlays: ArcSwap::new(Arc::new(initial.underlays)),
+            udp_underlay_next_hops: ArcSwap::new(Arc::new(initial.udp_underlay_next_hops)),
         });
 
         let inner_clone = inner.clone();
@@ -234,16 +230,12 @@ impl PeriodicUnderlayDiscovery {
                 tokio::time::sleep(fetch_interval).await;
                 let mut failed_attempts = 0;
                 loop {
-                    match discover_underlays(&api_client).await {
-                        Ok((underlays, udp_underlay_next_hops)) => {
-                            tracing::debug!(
-                                underlays=?underlays,
-                                "Successfully discovered underlays"
-                            );
-                            inner_clone.underlays.store(Arc::new(underlays));
+                    match discover_underlays(api_client.as_ref()).await {
+                        Ok(discovered) => {
+                            inner_clone.underlays.store(Arc::new(discovered.underlays));
                             inner_clone
                                 .udp_underlay_next_hops
-                                .store(Arc::new(udp_underlay_next_hops));
+                                .store(Arc::new(discovered.udp_underlay_next_hops));
                             break;
                         }
                         Err(e) => {
@@ -256,19 +248,20 @@ impl PeriodicUnderlayDiscovery {
             }
         });
 
-        Ok(Self { inner, task })
+        Self { inner, task }
     }
 }
 
-async fn discover_underlays(
-    api_client: &Arc<dyn EndhostApiClient>,
-) -> Result<
-    (
-        Vec<(IsdAsn, UnderlayInfo)>,
-        HashMap<PathInterface, net::SocketAddr>,
-    ),
-    CrpcClientError,
-> {
+/// The underlays that one request to an endhost API returns.
+pub(crate) struct DiscoveredUnderlays {
+    underlays: Vec<(IsdAsn, UnderlayInfo)>,
+    udp_underlay_next_hops: HashMap<PathInterface, net::SocketAddr>,
+}
+
+/// Gets the underlays of all ISD-ASes from `api_client`.
+pub(crate) async fn discover_underlays(
+    api_client: &dyn EndhostApiClient,
+) -> Result<DiscoveredUnderlays, CrpcClientError> {
     let res = api_client.list_underlays(IsdAsn::WILDCARD).await?;
     let mut udp_underlays = HashMap::new();
     for underlay in res.udp_underlay {
@@ -305,7 +298,11 @@ async fn discover_underlays(
             underlays.push(((*isd_as), UnderlayInfo::Snap(underlay.address.clone())));
         }
     }
-    Ok((underlays, udp_underlay_next_hops))
+    tracing::debug!(underlays=?underlays, "Successfully discovered underlays");
+    Ok(DiscoveredUnderlays {
+        underlays,
+        udp_underlay_next_hops,
+    })
 }
 
 #[cfg(test)]

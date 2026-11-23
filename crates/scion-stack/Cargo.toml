@@ -22,6 +22,7 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 endhost-api-client = { workspace = true }
+endhost-api-models = { workspace = true }
 foldhash = { workspace = true }
 futures = { workspace = true }
 hickory-resolver = { workspace = true }

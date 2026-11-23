@@ -17,8 +17,8 @@ mod priority_connect;
 
 use std::{borrow::Cow, fmt, net, sync::Arc, time::Duration};
 
-use endhost_api_client::client::CrpcEndhostApiClient;
-use rand::seq::IndexedRandom;
+use endhost_api_client::client::{CrpcEndhostApiClient, EndhostApiClient};
+use rand::seq::{IndexedRandom, SliceRandom};
 use reqwest_connect_rpc::{
     client::{CrpcClientCreationError, CrpcClientError},
     token_source::{TokenSource, static_token::StaticTokenSource},
@@ -33,10 +33,12 @@ use crate::{
         EndhostApiSource, EndhostApiSourceError, StaticEndhostApiDiscovery, StaticEndhostApis,
     },
     path::fetcher::{EndhostApiSegmentFetcher, traits::SegmentFetcher},
-    stack::ScionStack,
+    stack::{ScionStack, failover_client::FailoverEndhostApiClient},
     underlays::{
         SnapSocketConfig, UnderlayStack,
-        discovery::{PeriodicUnderlayDiscovery, UnderlayDiscovery},
+        discovery::{
+            DiscoveredUnderlays, PeriodicUnderlayDiscovery, UnderlayDiscovery, discover_underlays,
+        },
     },
 };
 
@@ -44,6 +46,7 @@ const DEFAULT_UDP_NEXT_HOP_RESOLVER_FETCH_INTERVAL: Duration = Duration::from_se
 const DEFAULT_ENDHOST_API_DISCOVERY_MAX_GROUPS: usize = 5;
 const DEFAULT_ENDHOST_API_DISCOVERY_APIS_PER_GROUP: usize = 2;
 const DEFAULT_ENDHOST_API_DISCOVERY_PER_GROUP_DELAY: Duration = Duration::from_millis(500);
+const DEFAULT_ENDHOST_API_FAILOVER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Factory that builds the UDP underlay's outbound IP resolver from the selected endhost API URL.
 type OutboundIpResolverFactory = Box<dyn FnOnce(Url) -> Arc<dyn OutboundIpResolver> + Send>;
@@ -81,6 +84,7 @@ pub struct ScionStackBuilder {
     endhost_api_source: Arc<dyn EndhostApiSource>,
     preferred_underlay: PreferredUnderlay,
     endhost_api_discovery: EndhostApiDiscoveryConfig,
+    endhost_api_failover_timeout: Duration,
     snap: SnapUnderlayConfig,
     udp: UdpUnderlayConfig,
 }
@@ -99,6 +103,7 @@ impl ScionStackBuilder {
             endhost_api_source: Arc::new(StaticEndhostApiDiscovery::global()),
             preferred_underlay: PreferredUnderlay::Udp,
             endhost_api_discovery: EndhostApiDiscoveryConfig::default(),
+            endhost_api_failover_timeout: DEFAULT_ENDHOST_API_FAILOVER_TIMEOUT,
             snap: SnapUnderlayConfig::default(),
             udp: UdpUnderlayConfig::default(),
         }
@@ -117,6 +122,9 @@ impl ScionStackBuilder {
     ///
     /// Can be useful if no DNS resolution is possible, so the client can be configured with custom
     /// name resolution or with IP addresses directly.
+    ///
+    /// Set a timeout on `crpc_client`. The stack does not stop a request to an endhost API by
+    /// itself. Without a timeout, a request to an endhost API that does not answer waits forever.
     #[must_use]
     pub fn with_crpc_client(mut self, crpc_client: reqwest::Client) -> Self {
         self.crpc_client = Some(crpc_client);
@@ -198,9 +206,28 @@ impl ScionStackBuilder {
     /// APIs are selected at random within each group. Setting this to a higher
     /// value increases redundancy at the cost of additional concurrent
     /// connections. Defaults to 2.
+    ///
+    /// After discovery, the stack fails over between all endhost APIs of the
+    /// group that answered first, also the ones that discovery did not probe
+    /// (see
+    /// [`with_endhost_api_failover_timeout`](Self::with_endhost_api_failover_timeout)).
     #[must_use]
     pub fn with_anapaya_ead_apis_per_group(mut self, apis_per_group: usize) -> Self {
         self.endhost_api_discovery.apis_per_group = apis_per_group;
+        self
+    }
+
+    /// Sets how long the stack waits for an endhost API before it sends a concurrent request to the
+    /// next one.
+    ///
+    /// After an error, the stack asks the next endhost API at once. The slow request stays open,
+    /// and the first answer that succeeds wins. The endhost API that gives this answer gets the
+    /// next requests first.
+    ///
+    /// Defaults to 3 s.
+    #[must_use]
+    pub fn with_endhost_api_failover_timeout(mut self, failover_timeout: Duration) -> Self {
+        self.endhost_api_failover_timeout = failover_timeout;
         self
     }
 
@@ -245,6 +272,7 @@ impl ScionStackBuilder {
             endhost_api_source,
             preferred_underlay,
             endhost_api_discovery,
+            endhost_api_failover_timeout,
             snap,
             udp,
         } = self;
@@ -253,15 +281,19 @@ impl ScionStackBuilder {
         // staggered by group priority. Group k starts after k *
         // per_group_delay or when group k-1 is fully exhausted, whichever
         // comes first.
-        let api_groups = endhost_api_source.endhost_apis().await?;
-        let api_groups: Vec<Vec<Url>> = {
+        let api_groups: Vec<Vec<Url>> = endhost_api_source
+            .endhost_apis()
+            .await?
+            .into_iter()
+            .map(|g| g.apis.into_iter().map(|a| a.address).collect::<Vec<_>>())
+            .filter(|group| !group.is_empty())
+            .take(endhost_api_discovery.max_groups)
+            .collect();
+        let sampled_groups: Vec<Vec<Url>> = {
             let mut rng = rand::rng();
             api_groups
-                .into_iter()
-                .map(|g| g.apis.into_iter().map(|a| a.address).collect::<Vec<_>>())
-                .filter(|group| !group.is_empty())
-                .take(endhost_api_discovery.max_groups)
-                .map(|group: Vec<Url>| {
+                .iter()
+                .map(|group| {
                     group
                         .sample(&mut rng, endhost_api_discovery.apis_per_group)
                         .cloned()
@@ -279,53 +311,55 @@ impl ScionStackBuilder {
 
         let token_source: Option<Arc<dyn TokenSource>> =
             endhost_api_token_source.or(auth_token_source.clone());
-        let crpc_c = crpc_client.clone();
-        let discover_underlays = move |url: Url| {
-            let token_source = token_source.clone();
-            let crpc_c = crpc_c.clone();
-            let url = url.clone();
-            async move {
-                let mut client = match crpc_c {
-                    Some(client) => {
-                        CrpcEndhostApiClient::new_with_client(&url, client)
-                            .map_err(ApiAttemptError::ClientSetup)?
-                    }
-                    None => {
-                        CrpcEndhostApiClient::new(&url).map_err(ApiAttemptError::ClientSetup)?
-                    }
-                };
-                if let Some(token_source) = &token_source {
-                    client.use_token_source(token_source.clone());
-                }
-                let client = Arc::new(client);
-                let discovery = PeriodicUnderlayDiscovery::new(
-                    client.clone(),
-                    udp.udp_next_hop_resolver_fetch_interval,
-                    ExponentialBackoff::new(0.5, 10.0, 2.0, 0.5),
-                )
-                .await
-                .map_err(ApiAttemptError::UnderlayDiscovery)?;
-                Ok((client, discovery))
+        let new_client = {
+            let crpc_client = crpc_client.clone();
+            move |url: &Url| {
+                new_endhost_api_client(url, crpc_client.as_ref(), token_source.as_ref())
             }
         };
+        let try_api = {
+            let new_client = new_client.clone();
+            move |(_, url): (usize, Url)| try_endhost_api(new_client(&url))
+        };
 
-        let (api_url, (endhost_api_client, underlay_discovery)) =
+        // Each item carries the index of its group, so that the stack knows the group of the
+        // endhost API that answers first.
+        let indexed_groups: Vec<Vec<(usize, Url)>> = sampled_groups
+            .iter()
+            .enumerate()
+            .map(|(group_idx, group)| group.iter().map(|url| (group_idx, url.clone())).collect())
+            .collect();
+        let ((group_idx, api_url), (selected_client, initial_underlays)) =
             priority_connect::try_priority_groups(
-                api_groups,
-                discover_underlays,
+                indexed_groups,
+                try_api,
                 endhost_api_discovery.per_group_delay,
             )
             .await
             .map_err(|errors| {
+                let errors = errors.into_iter().map(|((_, url), e)| (url, e)).collect();
                 BuildScionStackError::AllEndhostApisFailed(AllEndhostApisFailed::new(errors))
             })?;
         tracing::info!(url=%api_url, "Selected endhost API");
+        let endhost_api_client = Arc::new(failover_endhost_api_client(
+            (api_url.clone(), selected_client),
+            &api_groups[group_idx],
+            new_client,
+            endhost_api_failover_timeout,
+        ));
+        let underlay_discovery = PeriodicUnderlayDiscovery::new(
+            endhost_api_client.clone(),
+            initial_underlays,
+            udp.udp_next_hop_resolver_fetch_interval,
+            ExponentialBackoff::new(0.5, 10.0, 2.0, 0.5),
+        );
+        let segment_fetcher = EndhostApiSegmentFetcher::new(endhost_api_client.clone());
 
         // Resolve the outbound IP addresses for the UDP underlay sockets.
         // By default we assume that the interface used to reach the endhost API is the same as
         // the interface used to reach the data planes.
         let outbound_ip_resolver: Arc<dyn OutboundIpResolver> =
-            (udp.outbound_ip_resolver_factory)(api_url.clone());
+            (udp.outbound_ip_resolver_factory)(api_url);
 
         let underlay_stack = UnderlayStack::new(
             preferred_underlay,
@@ -339,8 +373,8 @@ impl ScionStackBuilder {
         );
 
         Ok(ScionStack::new(
-            Some(api_url),
-            Arc::new(EndhostApiSegmentFetcher::new(endhost_api_client)),
+            Some(endhost_api_client),
+            Arc::new(segment_fetcher),
             Arc::new(underlay_stack),
         ))
     }
@@ -383,6 +417,61 @@ impl Default for ScionStackBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Creates a client for the endhost API at `url`.
+fn new_endhost_api_client(
+    url: &Url,
+    crpc_client: Option<&reqwest::Client>,
+    token_source: Option<&Arc<dyn TokenSource>>,
+) -> Result<CrpcEndhostApiClient, CrpcClientCreationError> {
+    let mut client = match crpc_client {
+        Some(crpc_client) => CrpcEndhostApiClient::new_with_client(url, crpc_client.clone())?,
+        None => CrpcEndhostApiClient::new(url)?,
+    };
+    if let Some(token_source) = token_source {
+        client.use_token_source(token_source.clone());
+    }
+    Ok(client)
+}
+
+/// Gets the underlays from one endhost API during discovery.
+async fn try_endhost_api(
+    client: Result<CrpcEndhostApiClient, CrpcClientCreationError>,
+) -> Result<(Arc<dyn EndhostApiClient>, DiscoveredUnderlays), ApiAttemptError> {
+    let client: Arc<dyn EndhostApiClient> = Arc::new(client.map_err(ApiAttemptError::ClientSetup)?);
+    let underlays = discover_underlays(client.as_ref())
+        .await
+        .map_err(ApiAttemptError::UnderlayDiscovery)?;
+    Ok((client, underlays))
+}
+
+/// Creates the endhost API client of the stack.
+///
+/// The client first asks the `selected` endhost API. It can fail over to the other endhost APIs of
+/// `group`, because the endhost APIs of one group offer the same data. The other endhost APIs are
+/// in random order, so that the stacks of a group do not all fail over to the same endhost API.
+fn failover_endhost_api_client(
+    selected: (Url, Arc<dyn EndhostApiClient>),
+    group: &[Url],
+    new_client: impl Fn(&Url) -> Result<CrpcEndhostApiClient, CrpcClientCreationError>,
+    failover_timeout: Duration,
+) -> FailoverEndhostApiClient {
+    let mut others: Vec<&Url> = group.iter().filter(|url| **url != selected.0).collect();
+    others.shuffle(&mut rand::rng());
+    let others: Vec<(Url, Arc<dyn EndhostApiClient>)> = others
+        .into_iter()
+        .filter_map(|url| {
+            match new_client(url) {
+                Ok(client) => Some((url.clone(), Arc::new(client) as Arc<dyn EndhostApiClient>)),
+                Err(error) => {
+                    tracing::warn!(%url, %error, "The stack does not use the endhost API");
+                    None
+                }
+            }
+        })
+        .collect();
+    FailoverEndhostApiClient::new(selected, others, failover_timeout)
 }
 
 impl ScionStack {

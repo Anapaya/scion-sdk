@@ -35,7 +35,7 @@ use scion_quic::{
         server_endpoint::{Metrics, QuicScionEndpointDriver, QuicScionServerEndpoint},
     },
     reexport::squiche,
-    socket::GenericScionUdpSocket,
+    socket::{BoxedSocketError, GenericScionUdpSocket},
 };
 use tokio_util::sync::CancellationToken;
 use tracing;
@@ -48,6 +48,7 @@ use crate::{
         GetRouteAdvertisementResponse, IpAddressRange, RegisterEdgeTunIdentityRequest,
         RegisterEdgeTunIdentityResponse,
     },
+    socket::SendErrorTolerantSocket,
 };
 /// Connect-RPC path for the edge-tun control plane service.
 pub(crate) const SERVICE_PATH: &str = "anapaya.edgetun.v1.EdgeTunControlService";
@@ -205,7 +206,7 @@ async fn read_request_body(mut body: H3RequestBody) -> Result<Vec<u8>, CrpcError
 /// use std::sync::Arc;
 ///
 /// use anapaya_edge_tun::control::{EdgeTunControlPlane, api::server::EdgeTunControlPlaneCrpcApi};
-/// use scion_quic::socket::GenericScionUdpSocket;
+/// use scion_quic::socket::{BoxedSocketError, GenericScionUdpSocket};
 /// use tokio_util::sync::CancellationToken;
 ///
 /// # async fn example<C: EdgeTunControlPlane + 'static>(
@@ -213,10 +214,11 @@ async fn read_request_body(mut body: H3RequestBody) -> Result<Vec<u8>, CrpcError
 /// #     socket: Arc<dyn GenericScionUdpSocket>,
 /// #     config: scion_quic::reexport::squiche::Config,
 /// #     control_plane: Arc<C>,
-/// # ) {
+/// # ) -> Result<(), BoxedSocketError> {
 /// let api = EdgeTunControlPlaneCrpcApi::new(rnd_seed, socket, config, control_plane);
 /// let token = CancellationToken::new();
-/// api.start_listening(token).await;
+/// api.start_listening(token).await?;
+/// # Ok(())
 /// # }
 /// ```
 pub struct EdgeTunControlPlaneCrpcApi<C: EdgeTunControlPlane + 'static> {
@@ -266,16 +268,19 @@ impl<C: EdgeTunControlPlane + 'static> EdgeTunControlPlaneCrpcApi<C> {
 
         Self {
             endpoint,
-            socket,
+            socket: Arc::new(SendErrorTolerantSocket::new(socket)),
             service: EdgeTunControlService { control_plane },
         }
     }
 
     /// Starts listening for incoming Connect-RPC requests.
     ///
-    /// This runs until the provided `cancellation_token` is cancelled or a fatal
-    /// socket error occurs.
-    pub async fn start_listening(self, cancellation_token: CancellationToken) {
+    /// Returns `Ok` after the `cancellation_token` is cancelled. Returns an error if the socket
+    /// fails to receive. A failed send does not stop the API.
+    pub async fn start_listening(
+        self,
+        cancellation_token: CancellationToken,
+    ) -> Result<(), BoxedSocketError> {
         let driver = QuicScionEndpointDriver::with_config(
             self.endpoint,
             self.socket,
@@ -285,9 +290,7 @@ impl<C: EdgeTunControlPlane + 'static> EdgeTunControlPlaneCrpcApi<C> {
             Http3ServerConfig::new(self.service),
         );
 
-        if let Err(e) = driver.run(cancellation_token).await {
-            tracing::error!(?e, "EdgeTunControlPlaneCrpcApi: endpoint driver stopped");
-        }
+        driver.run(cancellation_token).await
     }
 }
 

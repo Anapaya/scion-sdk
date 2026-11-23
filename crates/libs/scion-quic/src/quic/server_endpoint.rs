@@ -494,6 +494,9 @@ where
     // XXX(dsd): The current implementation binds the driver to the tokio
     // runtime. However, a generalization only requires delegating task spawning
     // and timeout generation to an abstract runtime.
+    // XXX(bunert): The driver awaits each send in its only loop. A send on a path-aware socket can
+    // wait for a path lookup. Until the lookup ends, the driver receives no datagram for any
+    // connection.
     pub async fn run(mut self, cancel_token: CancellationToken) -> Result<(), BoxedSocketError> {
         let start_time = Instant::now();
         let timeout = tokio::time::sleep_until(start_time.into());

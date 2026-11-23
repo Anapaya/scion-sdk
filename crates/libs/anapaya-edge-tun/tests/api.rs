@@ -20,7 +20,10 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use ana_gotatun::x25519;
@@ -135,6 +138,47 @@ impl GenericScionUdpSocket for MockScionSocket {
     }
 }
 
+/// A socket that refuses a number of sends and passes all other calls to the inner socket.
+///
+/// It simulates a SCION socket that finds no path to the destination, for example because the
+/// endhost API is not available.
+struct RefuseSendsSocket {
+    inner: MockScionSocket,
+    /// The number of sends that the socket refuses next.
+    refusals: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl GenericScionUdpSocket for RefuseSendsSocket {
+    async fn send_to(
+        &self,
+        payload: &[u8],
+        destination: ScionSocketIpAddr,
+    ) -> Result<(), BoxedSocketError> {
+        let refused = self
+            .refusals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            return Err(Box::new(io::Error::other("no path to the destination")));
+        }
+        self.inner.send_to(payload, destination).await
+    }
+
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, ScionSocketIpAddr), BoxedSocketError> {
+        self.inner.recv_from(buf).await
+    }
+
+    fn local_addr(&self) -> ScionSocketIpAddr {
+        self.inner.local_addr()
+    }
+}
+
 // ─── Test helpers ───────────────────────────────────────────────────────────────
 
 /// Creates a socket pair for in-memory testing.
@@ -230,7 +274,7 @@ fn make_scion_addr(ia: &str, ip: impl Into<std::net::IpAddr>) -> ScionSocketIpAd
 
 /// Starts the API server and returns a cancellation token to stop it.
 fn start_server(
-    server_socket: MockScionSocket,
+    server_socket: impl GenericScionUdpSocket + 'static,
     control_plane: impl EdgeTunControlPlane + 'static,
 ) -> (CancellationToken, NamedTempFile, NamedTempFile) {
     let (server_config, cert_file, key_file) = make_server_quic_config();
@@ -244,7 +288,8 @@ fn start_server(
     let token = CancellationToken::new();
     let token_clone = token.clone();
     tokio::spawn(async move {
-        api.start_listening(token_clone).await;
+        // The mock socket fails to receive after the test drops the client socket.
+        let _ = api.start_listening(token_clone).await;
     });
     // Return the temp files so they stay alive for the duration of the test.
     (token, cert_file, key_file)
@@ -578,4 +623,48 @@ async fn test_unknown_path_returns_error() {
         .await;
 
     assert!(result.is_err(), "expected error for unknown path");
+}
+
+/// The control plane keeps serving a client after the socket fails to send, for example because
+/// the SCION stack finds no path to the client. QUIC sends the lost data again.
+#[test_log::test(tokio::test)]
+#[ntest::timeout(10_000)]
+async fn test_serves_requests_after_failed_sends() {
+    let (client_socket, server_socket) = make_socket_pair();
+    let server_addr = server_socket.local_addr();
+
+    let control_plane_addr = make_scion_addr("64-1:0:1", Ipv4Addr::new(1, 2, 3, 4));
+    let data_plane_addr = make_scion_addr("64-1:0:1", Ipv4Addr::new(1, 2, 3, 5));
+    let fake = FakeControlPlane {
+        control_plane_addr,
+        data_plane_addr,
+        responder_key: x25519::PublicKey::from([1u8; 32]),
+        assigned_addr: None,
+        routes: vec![],
+    };
+
+    // Refuse the first reply of the endpoint to the client.
+    let refusals = Arc::new(AtomicUsize::new(1));
+    let server_socket = RefuseSendsSocket {
+        inner: server_socket,
+        refusals: refusals.clone(),
+    };
+    let (_token, _cert, _key) = start_server(server_socket, fake);
+
+    let client = make_client(client_socket, server_addr).await;
+    client
+        .get_data_plane_configuration()
+        .await
+        .expect("request after a refused handshake send");
+
+    // Refuse the next send on the established connection.
+    refusals.store(1, Ordering::SeqCst);
+    let config = client
+        .get_data_plane_configuration()
+        .await
+        .expect("request after a refused send on the connection");
+
+    assert_eq!(refusals.load(Ordering::SeqCst), 0);
+    assert_eq!(config.control_plane_scion_sockaddr, control_plane_addr);
+    assert_eq!(config.data_plane_scion_sockaddr, data_plane_addr);
 }

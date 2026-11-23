@@ -5447,6 +5447,7 @@ dependencies = [
  "bytes",
  "chrono",
  "endhost-api-client",
+ "endhost-api-models",
  "foldhash 0.2.0",
  "futures",
  "hickory-resolver",
