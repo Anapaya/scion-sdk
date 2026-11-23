@@ -894,7 +894,11 @@ mod tests {
             .map(|index| vec![index as u8; SEGMENT_SIZE])
             .collect();
         assert_eq!(seen, expected);
-        if sender.state.max_gso_segments() > 1 && receiver.state.gro_segments() > 1 {
+        // On Windows, `gro_segments` is always 64, but `quinn-udp` keeps receive coalescing off.
+        if !cfg!(windows)
+            && sender.state.max_gso_segments() > 1
+            && receiver.state.gro_segments() > 1
+        {
             assert_eq!(
                 (first_meta.len, first_meta.stride),
                 (SEGMENTS * SEGMENT_SIZE, SEGMENT_SIZE),
