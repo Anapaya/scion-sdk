@@ -180,6 +180,7 @@ use std::{borrow::Cow, fmt, net, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use reqwest_connect_rpc::client::{CrpcClientCreationError, CrpcClientError};
+use scion_sdk_buffer_pool::BufferPool;
 use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr,
     identifier::{isd::Isd, isd_asn::IsdAsn},
@@ -220,6 +221,8 @@ pub struct ScionStack {
     underlay: Arc<dyn DynUnderlayStack>,
     scmp_error_receivers: Subscribers<dyn ScmpErrorReceiver>,
     send_error_receivers: Subscribers<dyn SendErrorReceiver>,
+    /// The receive buffers of all sockets of the stack.
+    recv_pool: BufferPool,
 }
 
 // Intentionally shows only the currently used endhost API URL; the underlay/fetcher/receivers are
@@ -245,6 +248,7 @@ impl ScionStack {
             underlay,
             scmp_error_receivers: Subscribers::new(),
             send_error_receivers: Subscribers::new(),
+            recv_pool: BufferPool::new(MAX_UNDERLAY_PACKET_SIZE, RECV_POOL_MAX_IDLE),
         }
     }
 
@@ -285,6 +289,7 @@ impl ScionStack {
             vec![Box::new(ScmpErrorHandler::new(
                 self.scmp_error_receivers.clone(),
             ))],
+            self.recv_pool.clone(),
         );
 
         if !socket_config.disable_default_segment_fetcher {
@@ -377,7 +382,7 @@ impl ScionStack {
             .underlay
             .bind_socket(SocketKind::Scmp, bind_addr)
             .await?;
-        Ok(ScmpScionSocket::new(socket))
+        Ok(ScmpScionSocket::new(socket, self.recv_pool.clone()))
     }
 
     /// Create a raw SCION socket.
@@ -399,7 +404,7 @@ impl ScionStack {
             .underlay
             .bind_socket(SocketKind::Raw, bind_addr)
             .await?;
-        Ok(RawScionSocket::new(socket))
+        Ok(RawScionSocket::new(socket, self.recv_pool.clone()))
     }
 
     /// Create a path-unaware SCION socket for advanced use cases.
@@ -422,7 +427,11 @@ impl ScionStack {
             .bind_socket(SocketKind::Udp, bind_addr)
             .await?;
 
-        Ok(PathUnawareUdpScionSocket::new(socket, vec![]))
+        Ok(PathUnawareUdpScionSocket::new(
+            socket,
+            vec![],
+            self.recv_pool.clone(),
+        ))
     }
 
     /// Get the list of local ISD-ASes available on the endhost.
@@ -804,6 +813,12 @@ pub enum ScionSocketReceiveError {
 /// This is large enough to hold any UDP datagram and can be used to size a receive buffer passed to
 /// [`UnderlaySocket::try_recv`].
 pub(crate) const MAX_UNDERLAY_PACKET_SIZE: usize = 65535;
+
+/// The largest number of free receive buffers that a [`ScionStack`] keeps.
+///
+/// A receive call holds one buffer while it waits for a packet. Thus up to this number of sockets
+/// can receive at the same time without an allocation for each packet.
+const RECV_POOL_MAX_IDLE: usize = 16;
 
 /// A trait that defines an abstraction over an underlay socket.
 ///

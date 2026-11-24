@@ -22,6 +22,7 @@ use std::{
 };
 
 use scion_quic::socket::{BoxedSocketError, GenericScionUdpSocket};
+use scion_sdk_buffer_pool::BufferPool;
 use sciparse::{
     address::{addr::ScionAddr, ip_socket_addr::ScionSocketIpAddr},
     core::{
@@ -60,6 +61,8 @@ pub struct PathUnawareUdpScionSocket {
     snap_data_plane: Option<net::SocketAddr>,
     /// The SCMP handlers.
     scmp_handlers: Vec<Box<dyn ScmpHandler>>,
+    /// The receive buffers of the stack.
+    recv_pool: BufferPool,
 }
 
 // Intentionally shows only the local address; the inner socket/handlers are not `Debug`.
@@ -76,12 +79,14 @@ impl PathUnawareUdpScionSocket {
     pub(crate) fn new(
         bound: BoundUnderlaySocket,
         scmp_handlers: Vec<Box<dyn ScmpHandler>>,
+        recv_pool: BufferPool,
     ) -> Self {
         Self {
             inner: bound.socket,
             local_addr: bound.local_addr,
             snap_data_plane: bound.snap_data_plane,
             scmp_handlers,
+            recv_pool,
         }
     }
 
@@ -125,7 +130,7 @@ impl PathUnawareUdpScionSocket {
         &self,
         buffer: &mut [u8],
     ) -> Result<(usize, ScionSocketIpAddr, ScionPath), ScionSocketReceiveError> {
-        let mut scratch = vec![0u8; MAX_UNDERLAY_PACKET_SIZE];
+        let mut scratch = self.recv_pool.get();
         loop {
             let n = self.inner.recv(&mut scratch).await?;
             let (packet, _rest) = ScionRawPacketView::try_from_slice(&scratch[..n])
@@ -219,7 +224,7 @@ impl PathUnawareUdpScionSocket {
         &self,
         buffer: &mut [u8],
     ) -> Result<(usize, ScionSocketIpAddr), ScionSocketReceiveError> {
-        let mut scratch = vec![0u8; MAX_UNDERLAY_PACKET_SIZE];
+        let mut scratch = self.recv_pool.get();
         loop {
             let n = self.inner.recv(&mut scratch).await?;
             let (packet, _rest) = ScionRawPacketView::try_from_slice(&scratch[..n])
@@ -336,14 +341,17 @@ pub struct ScmpScionSocket {
     local_addr: ScionSocketIpAddr,
     /// The SNAP data plane the socket is connected to (if a SNAP underlay is used).
     snap_data_plane: Option<net::SocketAddr>,
+    /// The receive buffers of the stack.
+    recv_pool: BufferPool,
 }
 
 impl ScmpScionSocket {
-    pub(crate) fn new(bound: BoundUnderlaySocket) -> Self {
+    pub(crate) fn new(bound: BoundUnderlaySocket, recv_pool: BufferPool) -> Self {
         Self {
             inner: bound.socket,
             local_addr: bound.local_addr,
             snap_data_plane: bound.snap_data_plane,
+            recv_pool,
         }
     }
 }
@@ -375,7 +383,7 @@ impl ScmpScionSocket {
     pub async fn recv_from_with_path(
         &self,
     ) -> Result<(Box<ScmpPayloadView>, ScionAddr, ScionPath), ScionSocketReceiveError> {
-        let mut scratch = vec![0u8; MAX_UNDERLAY_PACKET_SIZE];
+        let mut scratch = self.recv_pool.get();
         loop {
             let n = self.inner.recv(&mut scratch).await?;
             let (packet, _rest) = ScionRawPacketView::try_from_slice(&scratch[..n])
@@ -412,7 +420,7 @@ impl ScmpScionSocket {
     pub async fn recv_from(
         &self,
     ) -> Result<(Box<ScmpPayloadView>, ScionAddr), ScionSocketReceiveError> {
-        let mut scratch = vec![0u8; MAX_UNDERLAY_PACKET_SIZE];
+        let mut scratch = self.recv_pool.get();
         loop {
             let n = self.inner.recv(&mut scratch).await?;
             let (packet, _rest) = ScionRawPacketView::try_from_slice(&scratch[..n])
@@ -453,14 +461,17 @@ pub struct RawScionSocket {
     local_addr: ScionSocketIpAddr,
     /// The SNAP data plane the socket is connected to (if a SNAP underlay is used).
     snap_data_plane: Option<net::SocketAddr>,
+    /// The receive buffers of the stack.
+    recv_pool: BufferPool,
 }
 
 impl RawScionSocket {
-    pub(crate) fn new(bound: BoundUnderlaySocket) -> Self {
+    pub(crate) fn new(bound: BoundUnderlaySocket, recv_pool: BufferPool) -> Self {
         Self {
             inner: bound.socket,
             local_addr: bound.local_addr,
             snap_data_plane: bound.snap_data_plane,
+            recv_pool,
         }
     }
 }
@@ -473,7 +484,7 @@ impl RawScionSocket {
 
     /// Receive a raw SCION packet.
     pub async fn recv(&self) -> Result<Box<ScionRawPacketView>, ScionSocketReceiveError> {
-        let mut buf = vec![0u8; MAX_UNDERLAY_PACKET_SIZE];
+        let mut buf = self.recv_pool.get();
         let n = self.inner.recv(&mut buf).await?;
         let (view, _rest) = ScionRawPacketView::try_from_slice(&buf[..n])
             .expect("underlay recv returns a decoded packet");
@@ -1022,6 +1033,7 @@ mod tests {
                     snap_data_plane: None,
                 },
                 vec![], // no SCMP handlers needed
+                BufferPool::new(MAX_UNDERLAY_PACKET_SIZE, 1),
             );
             let socket = UdpScionSocket::new(
                 path_unaware,

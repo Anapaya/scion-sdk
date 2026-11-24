@@ -5463,6 +5463,7 @@ dependencies = [
  "scc",
  "scion-h3-axum",
  "scion-quic",
+ "scion-sdk-buffer-pool",
  "scion-sdk-utils",
  "sciparse",
  "simple-mermaid",
