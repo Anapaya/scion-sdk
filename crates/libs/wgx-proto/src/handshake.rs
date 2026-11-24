@@ -57,10 +57,10 @@ const TIMESTAMP_LEN: usize = 12;
 
 /// The number of bytes that follow the start of `mac1` in a handshake
 /// message: `mac1` and `mac2`, of 16 bytes each.
-const MAC1_FROM_END: usize = 32;
+pub(crate) const MAC1_FROM_END: usize = 32;
 /// The number of bytes that follow the start of `mac2` in a handshake
 /// message.
-const MAC2_FROM_END: usize = 16;
+pub(crate) const MAC2_FROM_END: usize = 16;
 
 // BEGIN gotatun verbatim:
 // https://github.com/mullvad/gotatun/blob/67de7d50fa9d6b83e64c6cee279b856f874c7f49/gotatun/src/noise/handshake.rs#L167-L172
@@ -225,9 +225,8 @@ enum HandshakeState {
 /// processing it. The sender keys `mac2` of its next handshake with that
 /// cookie, which proves that it can receive at the address it sends from.
 ///
-/// This crate never sends a cookie reply, because it declares itself under
-/// load nowhere. It consumes one, so that a peer that does rate limit can
-/// still complete a handshake with it.
+/// A responder of this crate sends a cookie reply through
+/// [`RateLimiter`](crate::rate_limiter::RateLimiter).
 #[derive(Default)]
 struct Cookies {
     /// The `mac1` of the last handshake that this peer sent. A cookie reply

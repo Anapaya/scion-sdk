@@ -33,16 +33,17 @@
 //! of WireGuard on the wire. An initiator takes either form, whatever it holds
 //! itself.
 //!
-//! The crate does not implement the cookie mechanism of WireGuard, which
-//! protects a peer against a denial-of-service attack under load. It writes a
-//! zero `mac2` field, and it never answers with a cookie reply. It does
-//! consume one, so that a peer that rate limits can complete a handshake with
-//! it.
+//! WireGuard protects a responder under load with a cookie mechanism. A
+//! [`TunnelState`] consumes a cookie reply and keys `mac2` of its next
+//! handshake with the cookie. A responder puts a
+//! [`rate_limiter::RateLimiter`] in front of its tunnels. The rate limiter
+//! answers a handshake with a cookie reply when a limit requires a cookie.
 
 mod crypto;
 mod session;
 
 pub mod handshake;
+pub mod rate_limiter;
 pub mod timers;
 pub mod tunnel;
 

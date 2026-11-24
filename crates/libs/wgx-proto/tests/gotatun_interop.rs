@@ -38,17 +38,19 @@ use gotatun::{
 };
 use wgx_proto::{
     PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
+    rate_limiter::{RateLimiter as SansioRateLimiter, SOURCE_LIMIT, Verdict},
     timers::KEEPALIVE_TIMEOUT,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-/// A handshake never rate limits in these tests, so the limit is out of reach.
+/// gotatun never rate limits a handshake in these tests, so its limit is out of
+/// reach.
 const HANDSHAKE_RATE_LIMIT: u64 = 1_000;
 
 const MTU: usize = 1500;
 
-/// The address that the tests give a datagram. gotatun keys its cookie on the
-/// address of the sender, and nothing else here reads it.
+/// The address that the tests give a datagram. The rate limiters of gotatun
+/// and of this crate key the cookie on this address.
 const SRC: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51820));
 
 /// What a peer does after it takes a datagram.
@@ -340,6 +342,55 @@ fn gotatun_initiates_and_this_crate_responds() {
         gotatun.recv(&data).payload.as_deref(),
         Some(&b"from this crate"[..])
     );
+}
+
+/// A gotatun initiator reads the cookie reply of a responder of this crate,
+/// and completes the handshake with the cookie in `mac2`.
+#[test]
+fn gotatun_completes_a_handshake_after_a_cookie_reply() {
+    let now = Instant::now();
+    let sansio_key = StaticSecret::random();
+    let gotatun_key = StaticSecret::random();
+    let sansio_public = PublicKey::from(&sansio_key);
+    let mut sansio = Sansio::new(
+        sansio_key,
+        PublicKey::from(&gotatun_key),
+        None,
+        None,
+        None,
+        now,
+    );
+    let mut gotatun = Gotatun::new(gotatun_key, sansio_public, None, None);
+    let mut rate_limiter =
+        SansioRateLimiter::new(&sansio_public, 100, now).expect("the limit is valid");
+
+    // Copies of the initiation bring its source to the source limit, so the
+    // responder answers the next copy with a cookie reply.
+    let mut init = gotatun.send(b"queued behind the handshake");
+    for _ in 0..SOURCE_LIMIT {
+        assert_eq!(
+            rate_limiter.verify(now, SRC, &mut init.clone()),
+            Ok(Verdict::Accept)
+        );
+    }
+    let Ok(Verdict::CookieReply { len }) = rate_limiter.verify(now, SRC, &mut init) else {
+        panic!("a source over the source limit gets a cookie reply");
+    };
+    assert_eq!(
+        gotatun.recv(&init[..usize::from(len)]),
+        Reaction::default(),
+        "gotatun consumes the cookie reply"
+    );
+
+    let mut init = gotatun.initiate();
+    assert_eq!(
+        rate_limiter.verify(now, SRC, &mut init),
+        Ok(Verdict::Accept),
+        "the cookie in mac2 passes the rate limiter"
+    );
+    let response = sansio.recv(now, &init).reply.expect("this crate responds");
+    let keepalive = gotatun.recv(&response).reply.expect("a keepalive");
+    assert_eq!(sansio.recv(now, &keepalive).payload, Some(Vec::new()));
 }
 
 /// Runs a handshake, and leaves both ends with a session.

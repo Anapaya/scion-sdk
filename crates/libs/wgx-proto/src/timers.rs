@@ -53,8 +53,8 @@ pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer that received data sends a keepalive after this time of silence.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// A peer drops a cookie of this age. The peer that issued it changes the
-/// secret that it derives a cookie from at the same period.
+/// A peer drops a cookie of this age. The peer that issued it changes its
+/// cookies at approximately the same interval.
 pub const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 
 /// The event whose time the tunnel records.

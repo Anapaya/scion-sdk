@@ -215,11 +215,6 @@ pub(crate) fn xaead_open_cookie(
 }
 
 /// Seals a cookie into a cookie reply.
-///
-/// The crate sends no cookie reply, because it implements no rate limiting.
-/// The function exists so that a test can build the reply that a peer under
-/// load would send.
-#[cfg(test)]
 pub(crate) fn xaead_seal_cookie(
     key: &[u8; KEY_LEN],
     nonce: &[u8; 24],

@@ -352,8 +352,7 @@ impl std::ops::DerefMut for HandshakeResp {
 /// is under load answers a handshake with this message instead of processing
 /// it. The initiator then repeats the handshake, keyed with the cookie.
 ///
-/// This crate consumes a cookie reply but never sends one, because it
-/// implements no rate limiting and therefore never declares itself under load.
+/// [`RateLimiter`](crate::rate_limiter::RateLimiter) writes this message.
 #[derive(FromBytes, IntoBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C)]
 pub struct CookieReply {

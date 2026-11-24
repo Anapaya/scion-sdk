@@ -181,8 +181,7 @@ impl Pair {
 
 /// Builds the cookie reply that a peer under load answers `handshake` with.
 ///
-/// The test plays that peer, because this crate implements no rate limiting
-/// and therefore never sends a cookie reply itself.
+/// The test builds the reply itself, so that the reply holds a known cookie.
 fn cookie_reply(peer_static_public: &PublicKey, handshake: &[u8], cookie: [u8; 16]) -> Vec<u8> {
     use blake2::{Blake2s256, Digest};
     use chacha20poly1305::{

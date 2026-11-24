@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests that a tunnel reaches the heap nowhere.
+//! Tests that a tunnel and `RateLimiter::verify` reach the heap nowhere.
 //!
 //! The crate promises that it allocates no buffer: the caller owns every
 //! buffer, and the crate works in it. A global allocator that counts holds
@@ -23,13 +23,17 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
 use wgx_proto::{
     PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
+    handshake::peer_identity,
+    rate_limiter::{RateLimiter, SOURCE_LIMIT, Verdict},
     timers::{KEEPALIVE_TIMEOUT, REKEY_AFTER_TIME},
+    wire::{Message, parse},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -72,6 +76,9 @@ fn count() -> usize {
 
 const MTU: usize = 1500;
 
+/// The address that the rate limiter sees as the source of the initiator.
+const SRC: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 51820));
+
 /// Carries the message in `buffer[..len]` to `peer`, and returns what the peer
 /// answers with.
 fn deliver(peer: &mut TunnelState, now: Instant, buffer: &mut [u8], len: usize) -> RecvAction {
@@ -87,6 +94,9 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     let responder_key = StaticSecret::random();
     let initiator_public = PublicKey::from(&initiator_key);
     let responder_public = PublicKey::from(&responder_key);
+    let responder_identity = responder_key.clone();
+    let mut rate_limiter =
+        RateLimiter::new(&responder_public, 100, now).expect("the limit is valid");
 
     let before_build = count();
     let mut initiator = TunnelState::new(
@@ -134,6 +144,18 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     let len = init.len();
     init_bytes[..len].copy_from_slice(init);
     buffer[..len].copy_from_slice(&init_bytes[..len]);
+
+    // A responder that serves many peers checks the initiation and reads the
+    // identity of the initiator before it picks a tunnel.
+    assert_eq!(
+        rate_limiter.verify(now, SRC, &mut buffer[..len]),
+        Ok(Verdict::Accept)
+    );
+    let Ok(Message::HandshakeInit(message)) = parse(&mut buffer[..len]) else {
+        panic!("expected a handshake initiation");
+    };
+    let identity = peer_identity(&responder_identity, message).expect("the identity opens");
+    assert_eq!(&identity.peer_static_public, initiator_public.as_bytes());
 
     let RecvAction::Send { len } = deliver(&mut responder, now, &mut buffer, len) else {
         panic!("expected a handshake response");
@@ -209,14 +231,43 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     else {
         panic!("expected a request for a handshake");
     };
+    let rekey = now + REKEY_AFTER_TIME;
     let init = initiator
-        .initiate_session(now + REKEY_AFTER_TIME)
+        .initiate_session(rekey)
         .expect("the initiation succeeds");
     let len = init.len();
     init_bytes[..len].copy_from_slice(init);
     buffer[..len].copy_from_slice(&init_bytes[..len]);
-    let RecvAction::Send { .. } = deliver(&mut responder, now + REKEY_AFTER_TIME, &mut buffer, len)
+
+    // Copies of the initiation bring its source to the source limit, so the
+    // responder answers the next copy with a cookie reply. The first copy also
+    // starts a new period.
+    for _ in 0..SOURCE_LIMIT {
+        assert_eq!(
+            rate_limiter.verify(rekey, SRC, &mut buffer[..len]),
+            Ok(Verdict::Accept)
+        );
+    }
+    let Ok(Verdict::CookieReply { len }) = rate_limiter.verify(rekey, SRC, &mut buffer[..len])
     else {
+        panic!("expected a cookie reply");
+    };
+    let RecvAction::Nothing = deliver(&mut initiator, rekey, &mut buffer, usize::from(len)) else {
+        panic!("expected the initiator to consume the cookie reply");
+    };
+
+    // The next initiation carries the cookie and passes.
+    let init = initiator
+        .initiate_session(rekey)
+        .expect("the initiation succeeds");
+    let len = init.len();
+    init_bytes[..len].copy_from_slice(init);
+    buffer[..len].copy_from_slice(&init_bytes[..len]);
+    assert_eq!(
+        rate_limiter.verify(rekey, SRC, &mut buffer[..len]),
+        Ok(Verdict::Accept)
+    );
+    let RecvAction::Send { .. } = deliver(&mut responder, rekey, &mut buffer, len) else {
         panic!("expected a handshake response");
     };
 
@@ -225,7 +276,7 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     assert_eq!(
         after - before,
         0,
-        "a tunnel allocated {} times: handshake, data, and timers must reach no heap",
+        "a tunnel allocated {} times: handshake, cookie, data, and timers must reach no heap",
         after - before
     );
     // The constructor is measured on its own, because a caller pays it once
