@@ -100,7 +100,7 @@ impl Sponsor {
             let target = CustomerDomain::new(dst.clone()).map_err(|source| {
                 SponsorError::InvalidDomain {
                     domain: dst,
-                    source,
+                    source: source.into(),
                 }
             })?;
 

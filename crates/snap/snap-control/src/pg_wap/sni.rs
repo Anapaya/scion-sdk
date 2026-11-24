@@ -33,6 +33,9 @@
 //! 4. [`NamespacedDomain`]: The SNI without the WAP ID used for IsdAs resolution.
 //!    (`<wap-namespace>.<customer-domain>`)
 
+pub use snap_tokens::wap::{CustomerDomain, CustomerDomainRef};
+use snap_tokens::wap::{HostnameError, MAX_LABEL_LEN, MAX_NAME_LEN};
+
 /// The extracted, validated SNI from the TLS handshake.
 ///
 /// The expected format is:
@@ -86,12 +89,12 @@ impl WapSNI {
     /// e.g. for `id.wap.domain.com` it returns `domain.com`
     pub fn customer_domain(&self) -> CustomerDomainRef<'_> {
         // find the second dot and return the rest of the string after it
-        CustomerDomainRef(
-            self.0
-                .splitn(3, '.')
-                .last()
-                .expect("SNI has at least 3 segments"),
-        )
+        let domain = self
+            .0
+            .splitn(3, '.')
+            .last()
+            .expect("SNI has at least 3 segments");
+        CustomerDomainRef::new(domain).expect("the labels of a valid SNI are valid")
     }
 
     /// The suffix appended to the Gateway Domain
@@ -117,79 +120,6 @@ impl WapSNI {
 }
 
 impl std::fmt::Display for WapSNI {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// The domain of the server that the WAP forwards to.
-///
-/// e.g. for `id.wap.domain.com` it is `domain.com`.
-///
-/// This is the part of a [`WapSNI`] that follows the WAP ID and the namespace, e.g.
-/// `domain.com` for `id.wap.domain.com`. Authorization grants are held per customer domain, so
-/// this is the key a client is authorized against.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CustomerDomain(String);
-
-impl CustomerDomain {
-    /// The customer domain of `id.wap.domain.com` is `domain.com`, but a single label is a
-    /// valid destination as well.
-    const MIN_LABELS: usize = 1;
-
-    /// Creates a customer domain from the given string.
-    ///
-    /// The name is lowercased and then validated, see `validate_hostname`.
-    pub fn new(mut domain: String) -> Result<Self, SniFormatError> {
-        domain.make_ascii_lowercase();
-        validate_hostname(&domain, Self::MIN_LABELS)?;
-
-        Ok(Self(domain))
-    }
-
-    /// Borrows this domain.
-    pub fn as_domain(&self) -> CustomerDomainRef<'_> {
-        CustomerDomainRef(&self.0)
-    }
-
-    /// Returns the domain as a string slice.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Lets a `HashMap<CustomerDomain, _>` be looked up with a [`CustomerDomainRef`], which does not
-/// own the string it points into.
-impl std::borrow::Borrow<str> for CustomerDomain {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<CustomerDomainRef<'_>> for CustomerDomain {
-    fn from(domain: CustomerDomainRef<'_>) -> Self {
-        Self(domain.0.to_owned())
-    }
-}
-
-impl std::fmt::Display for CustomerDomain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// A borrowed [`CustomerDomain`], as returned by [`WapSNI::customer_domain`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CustomerDomainRef<'a>(&'a str);
-
-impl<'a> CustomerDomainRef<'a> {
-    /// Returns the domain as a string slice.
-    pub fn as_str(&self) -> &'a str {
-        self.0
-    }
-}
-
-impl std::fmt::Display for CustomerDomainRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
@@ -231,12 +161,12 @@ impl NamespacedDomain {
 
     /// Returns the customer domain, e.g. `domain.com` for `wap.domain.com`.
     pub fn customer_domain(&self) -> CustomerDomainRef<'_> {
-        CustomerDomainRef(
-            self.0
-                .split_once('.')
-                .expect("a namespaced domain has at least 2 labels")
-                .1,
-        )
+        let domain = self
+            .0
+            .split_once('.')
+            .expect("a namespaced domain has at least 2 labels")
+            .1;
+        CustomerDomainRef::new(domain).expect("the labels of a valid namespaced domain are valid")
     }
 
     /// Returns the gateway domain.
@@ -326,13 +256,6 @@ impl std::fmt::Display for GatewayDomainRef<'_> {
     }
 }
 
-/// Maximum length of a DNS name in presentation format.
-///
-/// RFC 1035 §2.3.4 caps the wire format at 255 octets, which leaves 253 characters for the
-/// dotted string.
-const MAX_NAME_LEN: usize = 253;
-/// Maximum length of a single DNS label (RFC 1035 §2.3.4).
-const MAX_LABEL_LEN: usize = 63;
 /// Length of the `wg-` prefix that [`WapSNI::gateway_domain`] puts in front of the namespace.
 const GATEWAY_PREFIX_LEN: usize = WapSNI::GATEWAY_DOMAIN_SUFFIX.len() + 1;
 /// Maximum length of the WAP namespace label, so that `wg-<wap-namespace>` fits in one label.
@@ -360,44 +283,14 @@ fn validate_gateway_domain(
     Ok(())
 }
 
-/// Validates that `name` is a lowercase DNS hostname of at least `min_labels` labels.
-///
-/// The name follows the hostname syntax of RFC 952 and RFC 1123: every label is non-empty, at
-/// most [`MAX_LABEL_LEN`] bytes long and contains only `[a-z0-9-]`.
-///
-/// This is narrower than DNS itself, which puts no restriction on the content of a label
-/// (RFC 2181 §11). It matches what RFC 6066 permits in the SNI extension, where the name is
-/// carried in its ASCII form: internationalized names arrive as punycode A-labels and there is
-/// no trailing dot.
+/// Validates that `name` is a lowercase DNS hostname of at least `min_labels` labels, see
+/// [`snap_tokens::wap::validate_hostname`].
 ///
 /// The names are also interpolated into [`WapSNI::gateway_domain`] and resolved from there, so
-/// the restriction keeps characters that terminate an authority component, such as `/`, `?`,
-/// `#`, `@` and `:`, out of the derived name.
+/// the restriction to `[a-z0-9-]` keeps characters that terminate an authority component, such
+/// as `/`, `?`, `#`, `@` and `:`, out of the derived name.
 fn validate_hostname(name: &str, min_labels: usize) -> Result<(), SniFormatError> {
-    if name.len() > MAX_NAME_LEN {
-        return Err(SniFormatError::NameTooLong);
-    }
-
-    if name.split('.').count() < min_labels {
-        return Err(SniFormatError::TooFewSegments);
-    }
-
-    for label in name.split('.') {
-        if label.is_empty() {
-            return Err(SniFormatError::EmptyLabel);
-        }
-        if label.len() > MAX_LABEL_LEN {
-            return Err(SniFormatError::LabelTooLong(label.to_owned()));
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(SniFormatError::InvalidCharacters(label.to_owned()));
-        }
-    }
-
-    Ok(())
+    Ok(snap_tokens::wap::validate_hostname(name, min_labels)?)
 }
 
 /// Failures of the SNI and domain parsers of this module.
@@ -431,6 +324,22 @@ pub enum SniFormatError {
     /// The SNI is an address literal, which RFC 6066 does not permit.
     #[error("the SNI is an address literal")]
     AddressLiteral,
+    /// The name is not a valid hostname for a reason that no other variant names.
+    #[error("the name is not a valid hostname: {0}")]
+    InvalidHostname(HostnameError),
+}
+
+impl From<HostnameError> for SniFormatError {
+    fn from(err: HostnameError) -> Self {
+        match err {
+            HostnameError::NameTooLong => Self::NameTooLong,
+            HostnameError::TooFewLabels => Self::TooFewSegments,
+            HostnameError::EmptyLabel => Self::EmptyLabel,
+            HostnameError::LabelTooLong(label) => Self::LabelTooLong(label),
+            HostnameError::InvalidCharacters(label) => Self::InvalidCharacters(label),
+            other => Self::InvalidHostname(other),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,7 +392,7 @@ mod tests {
     fn domains_are_validated_like_the_sni_but_may_be_shorter() {
         assert!(CustomerDomain::new("backend".to_owned()).is_ok());
         assert_eq!(
-            CustomerDomain::new("back end".to_owned()).unwrap_err(),
+            SniFormatError::from(CustomerDomain::new("back end".to_owned()).unwrap_err()),
             SniFormatError::InvalidCharacters("back end".to_owned()),
         );
 

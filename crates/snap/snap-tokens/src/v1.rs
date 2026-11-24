@@ -23,10 +23,18 @@ use uuid::Uuid;
 /// The private claim that lists the customer domains that a token can sponsor on a WAP.
 ///
 /// The value is a string that holds a JSON array of customer domains, for example
-/// `"[\"shop.example.com\", \"api.example.com\"]"`.
+/// `"[\"shop.example.com\", \"api.example.com\"]"`. [`encode_wap_sponsor_dsts`] makes this
+/// value.
 ///
-/// A customer domain is the SNI without the WAP ID and the WAP namespace.
+/// A customer domain is the SNI without the WAP ID and the WAP namespace, see
+/// [`CustomerDomain`](crate::wap::CustomerDomain).
 pub const WAP_SPONSOR_DSTS_CLAIM: &str = "wap_sponsor_dsts";
+
+/// Encodes `dsts`, a list of customer domains, as the value of the [`WAP_SPONSOR_DSTS_CLAIM`].
+pub fn encode_wap_sponsor_dsts(dsts: &[impl AsRef<str>]) -> String {
+    let dsts: Vec<&str> = dsts.iter().map(AsRef::as_ref).collect();
+    serde_json::to_string(&dsts).expect("a list of strings encodes as JSON")
+}
 
 /// The version 1 pseudo SCION subscription identifier.
 ///
@@ -191,10 +199,10 @@ impl SnapTokenClaims {
     ///
     /// If the token already has the claim, the new value replaces it.
     pub fn set_wap_sponsor_dsts(&mut self, dsts: &[String]) {
-        let encoded = serde_json::to_string(dsts).expect("a list of strings encodes as JSON");
-
-        self.private_claims
-            .insert(WAP_SPONSOR_DSTS_CLAIM.to_owned(), encoded.into());
+        self.private_claims.insert(
+            WAP_SPONSOR_DSTS_CLAIM.to_owned(),
+            encode_wap_sponsor_dsts(dsts).into(),
+        );
     }
 }
 
@@ -332,6 +340,24 @@ mod tests {
             assert_eq!(
                 claims.wap_sponsor_dsts().unwrap(),
                 Some(vec!["b.example.com".to_owned()])
+            );
+        }
+    }
+
+    mod encode_wap_sponsor_dsts {
+        use super::*;
+        use crate::wap::CustomerDomain;
+
+        #[test]
+        fn should_encode_domains_as_a_json_array() {
+            let dsts = [
+                CustomerDomain::new("a.example.com".to_owned()).unwrap(),
+                CustomerDomain::new("b.example.com".to_owned()).unwrap(),
+            ];
+
+            assert_eq!(
+                encode_wap_sponsor_dsts(&dsts),
+                r#"["a.example.com","b.example.com"]"#
             );
         }
     }

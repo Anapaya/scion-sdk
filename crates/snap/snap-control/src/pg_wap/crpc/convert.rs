@@ -76,8 +76,12 @@ impl rpc::AuthorizeTargetsRequest {
         let mut targets = BTreeMap::new();
         for (target, segments) in self.targets {
             let segments = segments.try_into_model(&target)?;
-            let domain = CustomerDomain::new(target.clone())
-                .map_err(|source| ConvertError::InvalidTarget { target, source })?;
+            let domain = CustomerDomain::new(target.clone()).map_err(|source| {
+                ConvertError::InvalidTarget {
+                    target,
+                    source: source.into(),
+                }
+            })?;
 
             targets.insert(domain, segments);
         }
