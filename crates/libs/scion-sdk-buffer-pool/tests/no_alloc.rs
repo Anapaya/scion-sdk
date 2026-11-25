@@ -25,7 +25,7 @@ use std::{
     cell::Cell,
 };
 
-use scion_sdk_buffer_pool::BufferPool;
+use scion_sdk_buffer_pool::{BufferPool, PacketBuf};
 
 struct CountingAllocator;
 
@@ -82,6 +82,41 @@ fn steady_state_makes_no_allocation() {
             let second = pool.get_copy(&first).unwrap();
             assert_eq!(&second[..], &data);
             drop((first, second));
+        }
+    });
+    assert_eq!(allocations, 0, "the steady state allocated");
+}
+
+#[test]
+fn steady_state_of_packet_bufs_makes_no_allocation() {
+    const HEADER: &[u8] = b"head";
+    let pool = BufferPool::new(2048, 8);
+
+    // Warm-up: the pool allocates 1 buffer.
+    drop(pool.get());
+
+    let allocations = allocations_of(|| {
+        for round in 0..1000u32 {
+            let payload = round.to_be_bytes();
+
+            // A header goes in front of a payload, as for a frame to the LAN.
+            let mut packet = PacketBuf::copy_with_room(&pool, HEADER.len(), &payload, 0).unwrap();
+            packet
+                .take_headroom(HEADER.len())
+                .unwrap()
+                .copy_from_slice(HEADER);
+            assert_eq!(&packet[HEADER.len()..], &payload);
+            drop(packet);
+
+            // A header goes away in front of a payload, as for a frame from the LAN.
+            let mut frame = pool.get();
+            frame[..HEADER.len()].copy_from_slice(HEADER);
+            frame[HEADER.len()..HEADER.len() + payload.len()].copy_from_slice(&payload);
+            frame.truncate(HEADER.len() + payload.len());
+            let mut packet = PacketBuf::from(frame);
+            packet.release_to_headroom(HEADER.len()).unwrap();
+            assert_eq!(&packet[..], &payload);
+            drop(packet);
         }
     });
     assert_eq!(allocations, 0, "the steady state allocated");

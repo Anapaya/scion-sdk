@@ -9,5 +9,8 @@ repository = "https://github.com/anapaya/scion-sdk"
 keywords = ["SCION", "networking", "buffer", "pool"]
 categories = ["network-programming", "memory-management"]
 
+[dependencies]
+thiserror = { workspace = true }
+
 [lints]
 workspace = true

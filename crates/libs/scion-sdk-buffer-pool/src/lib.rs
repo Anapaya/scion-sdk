@@ -27,6 +27,8 @@
 //! - [`BufferPool::get_copy`] returns a buffer that holds a copy of a slice.
 //! - A buffer that the pool gives out again contains the data of its last owner. Do not keep key
 //!   material in a pooled buffer.
+//! - A [`PacketBuf`] holds a packet in a [`PooledBuf`], with room in front of the packet and after
+//!   it. It adds and removes headers and trailers without a copy of the packet.
 //!
 //! # Example
 //!
@@ -47,11 +49,15 @@
 
 #![forbid(unsafe_code)]
 
+mod packet;
+
 use std::{
     fmt,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+
+pub use packet::{HeadroomTooShortError, PacketBuf, PacketTooShortError, TailroomTooShortError};
 
 /// A pool of byte buffers of one fixed size.
 ///
@@ -90,16 +96,19 @@ impl BufferPool {
 
     /// Returns a buffer that holds a copy of `data`.
     ///
-    /// Returns `None` if `data` is longer than the buffer size.
-    #[must_use]
-    pub fn get_copy(&self, data: &[u8]) -> Option<PooledBuf> {
-        if data.len() > self.shared.buf_size {
-            return None;
+    /// Returns [`BufferTooShortError`] if `data` is longer than the buffer size.
+    pub fn get_copy(&self, data: &[u8]) -> Result<PooledBuf, BufferTooShortError> {
+        let available = self.shared.buf_size;
+        if data.len() > available {
+            return Err(BufferTooShortError {
+                needed: data.len(),
+                available,
+            });
         }
         let mut buf = self.get();
         buf.truncate(data.len());
         buf.copy_from_slice(data);
-        Some(buf)
+        Ok(buf)
     }
 }
 
@@ -110,6 +119,18 @@ impl fmt::Debug for BufferPool {
             .field("max_idle", &self.shared.max_idle)
             .finish_non_exhaustive()
     }
+}
+
+/// The error of [`BufferPool::get_copy`] and [`PacketBuf::copy_with_room`] if the buffer size of
+/// the pool is shorter than the operation needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the buffer has {available} bytes, but the operation needs {needed} bytes")]
+#[non_exhaustive]
+pub struct BufferTooShortError {
+    /// The number of bytes that the operation needs.
+    pub needed: usize,
+    /// The buffer size.
+    pub available: usize,
 }
 
 /// One buffer of a [`BufferPool`].
@@ -257,6 +278,12 @@ mod tests {
         let pool = BufferPool::new(4, 1);
         assert_eq!(&pool.get_copy(b"ab").unwrap()[..], b"ab");
         assert_eq!(&pool.get_copy(b"abcd").unwrap()[..], b"abcd");
-        assert!(pool.get_copy(b"abcde").is_none());
+        assert_eq!(
+            pool.get_copy(b"abcde").unwrap_err(),
+            BufferTooShortError {
+                needed: 5,
+                available: 4
+            }
+        );
     }
 }
