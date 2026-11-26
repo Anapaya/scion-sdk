@@ -180,6 +180,7 @@ use std::{borrow::Cow, fmt, net, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use reqwest_connect_rpc::client::{CrpcClientCreationError, CrpcClientError};
+use scion_path_selection::issues::SendError;
 use scion_sdk_buffer_pool::BufferPool;
 use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr,
@@ -794,6 +795,32 @@ pub enum ScionSocketSendError {
     /// Error return when send is called on a socket that is not connected.
     #[error("socket is not connected")]
     NotConnected,
+}
+
+impl ScionSocketSendError {
+    /// Returns the path issue of the error.
+    ///
+    /// Returns `None` for every error other than an unreachable next hop.
+    pub fn path_issue(&self) -> Option<SendError> {
+        // No wildcard arm, so that each new variant needs a decision here.
+        match self {
+            Self::UnderlayNextHopUnreachable {
+                isd_as,
+                interface_id,
+                address,
+                msg,
+            } => {
+                let issue =
+                    SendError::first_hop_unreachable(*isd_as, *interface_id, *address, msg.clone());
+                Some(issue)
+            }
+            Self::PathLookupError(_)
+            | Self::InvalidPacket(_)
+            | Self::Closed
+            | Self::IoError(_)
+            | Self::NotConnected => None,
+        }
+    }
 }
 
 /// SCION socket receive errors.

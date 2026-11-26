@@ -24,14 +24,16 @@
 //! [`GenericUplink`] is one established connection.
 //!
 //! An uplink is closed from either side: the uplink itself reports that it is no longer usable,
-//! e.g. after a network error, and the manager closes one it is dropping.
+//! e.g. after a network error, and the manager closes one that it drops or whose path has a
+//! severe issue.
 //!
 //! Either way a closed uplink is not handed out again and its streams are torn down.
 //!
 //! The invariants we maintain are:
 //! - There is only one uplink per (path, WAG) pair.
 //! - Only a client which is authorized for the (path, SNI) can establish a stream on an uplink.
-//! - An uplink is closed when it signals it is no longer usable, or when the manager drops it.
+//! - An uplink is closed when it signals it is no longer usable, when its path has a severe issue,
+//!   or when the manager drops it.
 //! - An uplink will be closed when there are no streams using it anymore.
 //! - An uplink tries to refresh its path with the same segments before it expires, otherwise
 //!   closes.
@@ -64,15 +66,18 @@ use std::{
 
 use anyhow::Context;
 use http::StatusCode;
+use scion_path_selection::issues::IssueMarker;
 use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr,
     path::{ScionPath, fingerprint::data_plane::DpPathFingerprint},
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{DurationSeconds, serde_as};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use crate::pg_wap::{
+    issues::IssueManager,
     paths::{GrantWatch, PathManager, PathSegmentsGuard, UsedPath},
     sni::WapSNI,
 };
@@ -156,6 +161,7 @@ struct UplinkManagerInner<Establisher: UplinkEstablisher> {
     /// Opens the connections to the WAGs.
     establisher: Establisher,
     paths: PathManager,
+    issues: IssueManager,
     config: UplinkManagerConfig,
 }
 
@@ -166,6 +172,7 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
     pub fn new(
         establisher: Establisher,
         paths: PathManager,
+        issues: IssueManager,
         config: UplinkManagerConfig,
     ) -> anyhow::Result<Self> {
         config.validate()?;
@@ -174,6 +181,7 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
             uplinks: RwLock::new(HashMap::new()),
             establisher,
             paths,
+            issues,
             config,
         })))
     }
@@ -243,19 +251,30 @@ pub enum EstablishStreamError {
     /// The uplink could not be established, or the stream could not be opened on it.
     #[error("Uplink error: {0}")]
     UplinkError(UplinkError),
+    /// A severe issue on the path came in while the uplink was established, so the manager closed
+    /// the new uplink.
+    ///
+    /// A new [`PathManager::best_path`] sees the issue, so the caller can try again with its path.
+    #[error("Severe issue on the path while the uplink was established")]
+    SeverePathIssue,
 }
 
 impl EstablishStreamError {
     /// The status code the WAG answered with, if it answered.
     pub fn status(&self) -> Option<StatusCode> {
         match self {
-            Self::NotAuthorized => None,
+            Self::NotAuthorized | Self::SeverePathIssue => None,
             Self::UplinkError(error) => error.status(),
         }
     }
 }
 
 impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
+    /// The manager closes the uplinks on the path of a new marker with this penalty or less, for
+    /// example an interface that is down, but not a single send error. See
+    /// [`IssueKind::penalty`](scion_path_selection::issues::IssueKind::penalty).
+    const CLOSE_PENALTY: f32 = -0.5;
+
     /// Returns a reference to the establisher that opens the uplinks.
     pub fn establisher(&self) -> &Establisher {
         &self.0.establisher
@@ -268,7 +287,11 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
     ///
     /// The returned guard carries the client's authorization for the path, see
     /// [`UplinkStreamGuard::grant_expired`]. `used_path` has to be the path
-    /// [`PathManager::best_path`] returned for this client and SNI.
+    /// [`PathManager::best_path`] returned for this client and SNI, and `now` has to be the time
+    /// that was given to that call.
+    ///
+    /// Returns [`EstablishStreamError::SeverePathIssue`] if a severe issue on the path came in
+    /// after `now`, while the new uplink was established.
     pub async fn establish_stream(
         &self,
         conn: ConnectionInfo,
@@ -287,10 +310,7 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
 
         // Prepare the uplink and increase its stream count, so it is not cleaned while the stream
         // is being established.
-        let reservation = self
-            .reserve_uplink(used_path, wag, now)
-            .await
-            .map_err(EstablishStreamError::UplinkError)?;
+        let reservation = self.reserve_uplink(used_path, wag, now).await?;
 
         let stream = reservation
             .entry()
@@ -312,7 +332,7 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
         used_path: UsedPath,
         wag: ScionSocketIpAddr,
         now: SystemTime,
-    ) -> Result<UplinkReservation<Establisher::Uplink>, UplinkError> {
+    ) -> Result<UplinkReservation<Establisher::Uplink>, EstablishStreamError> {
         let key = UplinkKey {
             path_fp: used_path.path.fingerprint(),
             wag,
@@ -336,7 +356,8 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
             .paths
             .hold_segments(&used_path, now)
             .await
-            .context("Failed to guard the segments of the uplink path")?;
+            .context("Failed to guard the segments of the uplink path")
+            .map_err(|error| EstablishStreamError::UplinkError(error.into()))?;
 
         // Establish the connection without holding the lock. Two clients racing for the same
         // key both establish one, and the loser's connection is dropped again below.
@@ -346,7 +367,9 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
             .establisher
             .establish_connection(used_path.path.clone(), wag, closed.clone())
             .await
-            .map_err(|e| e.context("Failed to establish uplink"))?;
+            .map_err(|e| {
+                EstablishStreamError::UplinkError(e.context("Failed to establish uplink"))
+            })?;
 
         let entry = Arc::new(UplinkEntry {
             uplink,
@@ -362,41 +385,137 @@ impl<Establisher: UplinkEstablisher> UplinkManager<Establisher> {
         let mut replaced = None;
 
         let mut uplinks = self.0.uplinks.write().unwrap();
-        let entry = match uplinks.entry(key) {
+        let (entry, inserted) = match uplinks.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut occupied)
                 if occupied.get().is_closed() =>
             {
                 tracing::debug!(?key, "Replacing a closed uplink");
                 replaced = Some(occupied.insert(entry.clone()));
 
-                entry
+                (entry, true)
             }
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 tracing::debug!(?key, "Lost the race to establish an uplink, dropping ours");
-                occupied.get().clone()
+                (occupied.get().clone(), false)
             }
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 tracing::debug!(?key, "Established a new uplink");
-                vacant.insert(entry).clone()
+                (vacant.insert(entry).clone(), true)
             }
         };
 
-        let reservation = UplinkReservation::new(entry);
+        let reservation = UplinkReservation::new(entry.clone());
 
         drop(uplinks);
         // Drop replaced outside the lock
         drop(replaced);
 
+        // Notify a new uplink of the markers stored before or during its establishment. A marker
+        // stored after this read reaches the uplink through the notification loop, because the
+        // entry is already in the map.
+        if inserted {
+            let mut closed_on_issue = false;
+            let used_path = entry.used_path();
+            for marker in self.0.issues.matching_markers(&used_path.path) {
+                entry.uplink.path_issue(&marker);
+
+                // Close the uplink on a severe marker that came in after `now`, during the
+                // establishment. `best_path` at `now` picked the path without that marker, and a
+                // later `best_path` sees it, so the close cannot loop.
+                if marker.penalty.value() <= Self::CLOSE_PENALTY && marker.timestamp > now {
+                    tracing::info!(
+                        ?key,
+                        target = ?marker.target,
+                        penalty = marker.penalty.value(),
+                        "Closing a new uplink after a severe issue on its path"
+                    );
+                    entry.closed.cancel();
+                    closed_on_issue = true;
+                }
+            }
+
+            if closed_on_issue {
+                return Err(EstablishStreamError::SeverePathIssue);
+            }
+        }
+
         Ok(reservation)
     }
 
-    /// Runs the maintenance loop for the uplink manager.
+    /// Runs the maintenance loop, and the loop that notifies the uplinks of new path issues.
     ///
     /// Reads the wall clock itself, unlike every other entry point. Never returns.
     pub async fn run(&self) {
-        loop {
-            self.maintain(SystemTime::now()).await;
-            tokio::time::sleep(self.0.config.maintenance_interval).await;
+        // Subscribe before the loops start, so that no marker after this call goes missing.
+        let mut markers = self.0.issues.subscribe();
+
+        let maintenance = async {
+            loop {
+                self.maintain(SystemTime::now()).await;
+                tokio::time::sleep(self.0.config.maintenance_interval).await;
+            }
+        };
+
+        let notifications = async {
+            loop {
+                match markers.recv().await {
+                    Ok(marker) => self.notify_path_issue(&marker),
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(
+                            missed,
+                            "Missed path issues, so no uplink gets notice of them"
+                        );
+                    }
+                    // The manager holds the issue manager, so the sender lives as long as `self`.
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        };
+
+        tokio::join!(maintenance, notifications);
+    }
+
+    /// Calls [`GenericUplink::path_issue`] on each open uplink whose path matches `marker`.
+    ///
+    /// If the penalty of `marker` is `CLOSE_PENALTY` or less, the manager also closes these
+    /// uplinks.
+    pub fn notify_path_issue(&self, marker: &IssueMarker) {
+        // Snapshot the uplinks, so that the map is not locked while they handle the issue.
+        let uplinks: Vec<(UplinkKey, Arc<UplinkEntry<Establisher::Uplink>>)> = self
+            .0
+            .uplinks
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(key, entry)| (*key, entry.clone()))
+            .collect();
+
+        for (key, entry) in uplinks {
+            // A closed uplink is about to be dropped, so it needs no notice.
+            if entry.is_closed() {
+                continue;
+            }
+
+            // Skip an uplink whose path the target of the marker does not match. The key holds the
+            // fingerprint, because a refreshed path keeps it.
+            let used_path = entry.used_path();
+            if !marker.target.matches_path(&used_path.path, &key.path_fp) {
+                continue;
+            }
+
+            entry.uplink.path_issue(marker);
+
+            // Close the uplink on a severe issue, so that its streams end at once and do not wait
+            // for a timeout. The maintenance loop reaps the uplink.
+            if marker.penalty.value() <= Self::CLOSE_PENALTY {
+                tracing::info!(
+                    ?key,
+                    target = ?marker.target,
+                    penalty = marker.penalty.value(),
+                    "Closing an uplink after a severe issue on its path"
+                );
+                entry.closed.cancel();
+            }
         }
     }
 
@@ -535,7 +654,7 @@ pub struct UplinkEntry<UplinkType: GenericUplink> {
     _segments_guard: PathSegmentsGuard,
     active_stream_count: AtomicUsize,
     /// Cancelled once the uplink is closed, either by the uplink itself after a network error or
-    /// by the manager when it drops the uplink.
+    /// by the manager when it drops the uplink or after a severe issue on its path.
     closed: CancellationToken,
 }
 
@@ -680,9 +799,9 @@ pub trait UplinkEstablisher: Send + Sync + 'static {
     /// The uplink has to cancel it once it is no longer usable, e.g. after a network error. An
     /// uplink that never cancels the token keeps being used.
     ///
-    /// The manager cancels it when it drops the uplink, which is not a failure: an uplink is also
-    /// dropped once nothing streams over it anymore. An implementation can await it to shut its own
-    /// tasks down.
+    /// The manager cancels it when it drops the uplink or after a severe issue on its path. A drop
+    /// is not a failure: an uplink is also dropped once nothing streams over it anymore. An
+    /// implementation can await it to shut its own tasks down.
     ///
     /// ### Parameters
     /// - `path`: The SCION path to use for the uplink.
@@ -719,6 +838,21 @@ pub trait GenericUplink: Send + Sync + 'static {
 
     /// Switches the uplink over to `new_path` without interrupting its streams.
     fn replace_path(&self, new_path: ScionPath) -> Result<(), UplinkError>;
+
+    /// Handles a new issue on the path of the uplink.
+    ///
+    /// The manager calls this from its run loop, and from [`UplinkManager::establish_stream`] for
+    /// a new uplink. The implementation must return fast and must not block, because a slow call
+    /// also delays the stream of the client.
+    ///
+    /// A new uplink also gets the markers that its path had before. Around its establishment, the
+    /// manager can call this twice for one marker.
+    ///
+    /// If a severe marker came in after the establishment of the uplink started, the manager
+    /// closes the uplink after this call. See [`UplinkManager::notify_path_issue`].
+    ///
+    /// The default does nothing.
+    fn path_issue(&self, _marker: &IssueMarker) {}
 }
 
 #[cfg(test)]
@@ -726,13 +860,15 @@ mod tests {
     use std::sync::Mutex;
 
     use futures::FutureExt;
+    use scion_path_selection::{issues::IssueMarkerTarget, score::Score};
 
     use super::*;
     use crate::pg_wap::{
         paths::UsedPath,
         test_util::{
-            Fixture, IDLE_EVICTION_TIME, MockFetcher, at, client_ip, core_ia, granted_id, leaf_ia,
-            other_client_ip, other_sni, sni, stranger_ip, up_segment, wag,
+            Fixture, IDLE_EVICTION_TIME, MockFetcher, UP_IFS, at, client_ip, core_ia,
+            first_hop_issue, granted_id, interface_down_issue, leaf_ia, other_client_ip,
+            other_leaf_ia, other_sni, sni, stranger_ip, up_segment, wag,
         },
     };
 
@@ -778,6 +914,7 @@ mod tests {
         StreamRefused,
         PathReplaced,
         PathReplacementRejected,
+        PathIssue(IssueMarkerTarget),
     }
 
     impl TestUplinks {
@@ -835,6 +972,22 @@ mod tests {
                     event,
                     UplinkEvent::PathReplaced | UplinkEvent::PathReplacementRejected
                 )
+            })
+        }
+
+        /// The targets of the path issues that the uplinks got, in order.
+        fn path_issues(&self) -> Vec<IssueMarkerTarget> {
+            self.with_state(|state| {
+                state
+                    .log
+                    .iter()
+                    .filter_map(|event| {
+                        match event {
+                            UplinkEvent::PathIssue(target) => Some(*target),
+                            _ => None,
+                        }
+                    })
+                    .collect()
             })
         }
 
@@ -939,6 +1092,11 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn path_issue(&self, marker: &IssueMarker) {
+            self.0
+                .with_state(|state| state.log.push(UplinkEvent::PathIssue(marker.target)));
+        }
     }
 
     /// Everything a test needs: the primitives, the uplinks the manager establishes, the manager,
@@ -963,6 +1121,7 @@ mod tests {
         UplinkManager::new(
             uplinks,
             fixture.paths.clone(),
+            fixture.issues.clone(),
             UplinkManagerConfig {
                 min_path_lifetime,
                 ..UplinkManagerConfig::default()
@@ -1807,5 +1966,210 @@ mod tests {
             0,
             "the segments are secured before anything is connected"
         );
+    }
+
+    mod path_issue_notice {
+        use super::*;
+
+        #[tokio::test]
+        async fn should_call_path_issue_once_on_an_open_uplink_whose_path_the_marker_matches() {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            manager.notify_path_issue(&leaf_first_hop_marker());
+
+            assert_eq!(uplinks.path_issues(), [leaf_first_hop_target()]);
+        }
+
+        #[tokio::test]
+        async fn should_not_call_path_issue_on_an_uplink_whose_path_the_marker_does_not_match() {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            let marker =
+                IssueMarker::from_issue(&first_hop_issue(other_leaf_ia(), UP_IFS.1), at(0))
+                    .expect("a first hop marker");
+            manager.notify_path_issue(&marker);
+
+            assert_eq!(uplinks.path_issues(), []);
+        }
+
+        #[tokio::test]
+        async fn should_not_call_path_issue_on_a_closed_uplink() {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+            uplinks.close(0);
+
+            manager.notify_path_issue(&leaf_first_hop_marker());
+
+            assert_eq!(uplinks.path_issues(), []);
+        }
+
+        #[tokio::test]
+        async fn should_pass_a_reported_marker_on_to_the_uplink_while_run_runs() {
+            let (fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            // On the current thread runtime, the first yield lets `run` subscribe.
+            let running = manager.clone();
+            let run = tokio::spawn(async move { running.run().await });
+            tokio::task::yield_now().await;
+
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), UP_IFS.1), at(0));
+            for _ in 0..10 {
+                if !uplinks.path_issues().is_empty() {
+                    break;
+                }
+
+                tokio::task::yield_now().await;
+            }
+
+            run.abort();
+            assert_eq!(uplinks.path_issues(), [leaf_first_hop_target()]);
+        }
+
+        #[tokio::test]
+        async fn should_call_path_issue_on_a_new_uplink_for_each_marker_its_path_had_before() {
+            let (fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), UP_IFS.1), at(0));
+
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            assert_eq!(uplinks.path_issues(), [leaf_first_hop_target()]);
+        }
+
+        #[tokio::test]
+        async fn should_close_an_uplink_when_a_new_marker_on_its_path_has_a_severe_penalty() {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            manager.notify_path_issue(&leaf_interface_down_marker(0));
+
+            assert!(
+                uplinks.is_closed(0),
+                "an interface down at -1.0 closes the uplink"
+            );
+        }
+
+        #[tokio::test]
+        async fn should_keep_an_uplink_open_when_a_new_marker_on_its_path_has_a_mild_penalty() {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            manager.notify_path_issue(&leaf_first_hop_marker());
+
+            assert!(
+                !uplinks.is_closed(0),
+                "a send error at -0.4 keeps the uplink open"
+            );
+        }
+
+        #[tokio::test]
+        async fn should_close_a_new_uplink_on_a_severe_marker_from_during_its_establishment() {
+            let (fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            fixture
+                .issues
+                .report(&interface_down_issue(leaf_ia(), UP_IFS.1), at(1));
+
+            let result = manager
+                .establish_stream(
+                    connection(client_ip()),
+                    &sni(),
+                    used.clone(),
+                    wag(core_ia()),
+                    at(0),
+                )
+                .await;
+
+            assert!(
+                matches!(result, Err(EstablishStreamError::SeverePathIssue)),
+                "the caller selects a path again"
+            );
+            assert!(
+                uplinks.is_closed(0),
+                "best_path at 0 s could not see the marker at 1 s"
+            );
+        }
+
+        #[tokio::test]
+        async fn should_close_an_uplink_when_a_new_marker_on_its_path_has_exactly_the_close_penalty()
+         {
+            let (_fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            let _stream = open_stream(&manager, &used, 0).await;
+
+            let marker = IssueMarker::new(
+                leaf_first_hop_target(),
+                at(0),
+                Score::new_clamped(UplinkManager::<TestUplinks>::CLOSE_PENALTY),
+            );
+            manager.notify_path_issue(&marker);
+
+            assert!(uplinks.is_closed(0));
+        }
+
+        #[tokio::test]
+        async fn should_keep_a_new_uplink_open_on_a_severe_marker_from_before_its_establishment() {
+            let (fixture, uplinks, manager, used) = granted_path_fixture(NEVER_REPATH, DAYS).await;
+            fixture
+                .issues
+                .report(&interface_down_issue(leaf_ia(), UP_IFS.1), at(0));
+
+            let _stream = open_stream(&manager, &used, 5).await;
+
+            assert_eq!(
+                uplinks.path_issues().len(),
+                1,
+                "the uplink still gets the notice"
+            );
+            assert!(
+                !uplinks.is_closed(0),
+                "best_path at 5 s already ranked the path with the marker at 0 s"
+            );
+        }
+
+        /// A grant that outlives every test.
+        const DAYS: Duration = Duration::from_secs(10 * 24 * 3600);
+
+        /// Opens a stream over `used` at `secs`, so that the manager establishes an uplink and
+        /// keeps it.
+        async fn open_stream(
+            manager: &UplinkManager<TestUplinks>,
+            used: &UsedPath,
+            secs: u64,
+        ) -> UplinkStreamGuard<TestUplink> {
+            manager
+                .establish_stream(
+                    connection(client_ip()),
+                    &sni(),
+                    used.clone(),
+                    wag(core_ia()),
+                    at(secs),
+                )
+                .await
+                .expect("the stream is established")
+        }
+
+        /// The target of a send error on the first hop of the test path, which leaves
+        /// [`leaf_ia`] on `UP_IFS.1`.
+        fn leaf_first_hop_target() -> IssueMarkerTarget {
+            IssueMarkerTarget::FirstHop {
+                isd_asn: leaf_ia(),
+                egress_interface: UP_IFS.1,
+            }
+        }
+
+        fn leaf_interface_down_marker(secs: u64) -> IssueMarker {
+            IssueMarker::from_issue(&interface_down_issue(leaf_ia(), UP_IFS.1), at(secs))
+                .expect("an interface marker")
+        }
+
+        fn leaf_first_hop_marker() -> IssueMarker {
+            IssueMarker::from_issue(&first_hop_issue(leaf_ia(), UP_IFS.1), at(0))
+                .expect("a first hop marker")
+        }
     }
 }

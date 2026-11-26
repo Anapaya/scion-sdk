@@ -25,10 +25,12 @@ use std::{
 };
 
 use endhost_api_models::SegmentsError;
+use scion_path_selection::issues::{IssueKind, SendError};
 use sciparse::{
     address::ip_socket_addr::ScionSocketIpAddr,
     dataplane_path::standard::types::HopFieldMac,
     identifier::isd_asn::IsdAsn,
+    payload::scmp::model::ScmpExternalInterfaceDown,
     reexport::p256,
     segment::{
         AsEntry, HopEntry, SegmentHopField, Segments, SegmentsPage, SignedPathSegment,
@@ -39,6 +41,7 @@ use sciparse::{
 use super::{
     crpc::model::{AuthSegments, Sponsor},
     grants::{GrantManager, GrantManagerConfig, GrantedSegmentId},
+    issues::IssueManager,
     paths::PathManager,
     segments::{SegmentManager, SegmentManagerConfig, SegmentStoreId},
 };
@@ -95,6 +98,11 @@ pub fn core_ia() -> IsdAsn {
 
 pub fn leaf_ia() -> IsdAsn {
     "1-ff00:0:111".parse().unwrap()
+}
+
+/// The AS between [`core_ia`] and [`leaf_ia`] on [`long_up_segment`].
+pub fn middle_ia() -> IsdAsn {
+    "1-ff00:0:112".parse().unwrap()
 }
 
 /// The core AS on the far side of the core segment.
@@ -228,6 +236,55 @@ pub fn other_up_segment(timestamp: u32) -> SignedPathSegment {
             },
         ],
     )
+}
+
+/// The interfaces of [`long_up_segment`], as (core egress, middle ingress, middle egress, leaf
+/// ingress).
+pub const LONG_UP_IFS: (u16, u16, u16, u16) = (7, 8, 9, 10);
+
+/// An up segment from [`core_ia`] over [`middle_ia`] to [`leaf_ia`], one hop longer than
+/// [`up_segment`].
+pub fn long_up_segment(timestamp: u32) -> SignedPathSegment {
+    segment(
+        timestamp,
+        u8::MAX,
+        &[
+            Hop {
+                ia: core_ia(),
+                ingress: 0,
+                egress: LONG_UP_IFS.0,
+            },
+            Hop {
+                ia: middle_ia(),
+                ingress: LONG_UP_IFS.1,
+                egress: LONG_UP_IFS.2,
+            },
+            Hop {
+                ia: leaf_ia(),
+                ingress: LONG_UP_IFS.3,
+                egress: 0,
+            },
+        ],
+    )
+}
+
+/// A send error on the first hop that leaves `isd_asn` on `interface`: a `FirstHop` target with
+/// the penalty -0.4.
+pub fn first_hop_issue(isd_asn: IsdAsn, interface: u16) -> IssueKind {
+    let err = SendError::first_hop_unreachable(isd_asn, interface, None, "unreachable");
+
+    IssueKind::Socket { err }
+}
+
+/// An SCMP interface down for `interface` of `isd_asn`: an `Interface` target with the penalty
+/// -1.0.
+pub fn interface_down_issue(isd_asn: IsdAsn, interface: u16) -> IssueKind {
+    let error = ScmpExternalInterfaceDown::new(isd_asn, interface, Vec::new()).into();
+
+    IssueKind::Scmp {
+        src_ia: isd_asn,
+        error,
+    }
 }
 
 /// The `n`th up segment of an open ended family, each with its own fingerprint.
@@ -374,6 +431,7 @@ pub struct Fixture {
     pub grant: GrantManager,
     pub fetcher: Arc<MockFetcher>,
     pub segments: SegmentManager,
+    pub issues: IssueManager,
     pub paths: PathManager,
 }
 
@@ -415,12 +473,14 @@ impl Fixture {
             Box::new(fetcher.clone()),
         )
         .expect("a valid SegmentManagerConfig");
-        let paths = PathManager::new(segments.clone(), grant.clone());
+        let issues = IssueManager::new();
+        let paths = PathManager::new(segments.clone(), grant.clone(), issues.clone());
 
         Self {
             grant,
             fetcher,
             segments,
+            issues,
             paths,
         }
     }

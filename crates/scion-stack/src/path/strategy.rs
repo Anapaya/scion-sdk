@@ -53,7 +53,7 @@ impl PathStrategy {
     #[cfg(test)]
     pub(crate) fn add_scoring(
         &mut self,
-        scoring: impl crate::path::scoring::PathScoring,
+        scoring: impl scion_path_selection::scoring::PathScoring<PathManagerPath>,
         impact: f32,
     ) {
         self.scoring = std::mem::take(&mut self.scoring).with_scorer(scoring, impact);

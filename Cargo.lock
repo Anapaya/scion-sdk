@@ -5334,6 +5334,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scion-path-selection"
+version = "0.9.0"
+dependencies = [
+ "sciparse",
+]
+
+[[package]]
 name = "scion-protobuf"
 version = "0.9.0"
 dependencies = [
@@ -5465,6 +5472,7 @@ dependencies = [
  "reqwest-connect-rpc",
  "scc",
  "scion-h3-axum",
+ "scion-path-selection",
  "scion-quic",
  "scion-sdk-buffer-pool",
  "scion-sdk-utils",
@@ -5985,6 +5993,7 @@ dependencies = [
  "prometheus",
  "reqwest",
  "scc",
+ "scion-path-selection",
  "scion-protobuf",
  "scion-sdk-observability",
  "scion-sdk-token-validator",

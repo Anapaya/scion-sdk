@@ -42,6 +42,7 @@ axum-connect-rpc = { path = "crates/libs/axum-connect-rpc", version = "0.9.0" }
 reqwest-connect-rpc = { path = "crates/libs/reqwest-connect-rpc", version = "0.9.0" }
 scion-connect-rpc = { path = "crates/libs/scion-connect-rpc", version = "0.9.0" }
 scion-h3-axum = { path = "crates/libs/scion-h3-axum", version = "0.9.0" }
+scion-path-selection = { path = "crates/libs/scion-path-selection", version = "0.9.0" }
 scion-quic = { path = "crates/libs/scion-quic", version = "0.9.0" }
 scion-sdk-buffer-pool = { path = "crates/libs/scion-sdk-buffer-pool", version = "0.9.0" }
 scion-sdk-observability = { path = "crates/libs/scion-sdk-observability", version = "0.9.0" }

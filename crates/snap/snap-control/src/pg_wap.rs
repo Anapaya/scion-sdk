@@ -14,11 +14,13 @@
 
 //! PathGuard WAP SNAP extension.
 //!
-//! The WAP control plane is assembled from five components:
+//! The WAP control plane is assembled from six components:
 //!
 //! * [`grants::GrantManager`] - Manages which client IPs are authorized for which targets and
 //!   segments, and when those authorizations expire.
 //! * [`segments::SegmentManager`] -  Keeps public segments for the (src, dst) pairs in use fresh.
+//! * [`issues::IssueManager`] - Holds the known path issues and their decaying penalties, and
+//!   announces each new issue.
 //! * [`paths::PathManager`] -  Combines public and granted segments into the single best path, and
 //!   reports which segments it used.
 //! * [`uplinks::UplinkManager`] - Creates and manages one uplink per (path, WAG) pair, multiplexes
@@ -41,6 +43,7 @@
 use crate::pg_wap::{
     dns::{DnsManager, DnsResolver},
     grants::GrantManager,
+    issues::IssueManager,
     paths::PathManager,
     segments::SegmentManager,
     uplinks::{UplinkEstablisher, UplinkManager},
@@ -50,6 +53,7 @@ pub mod crpc;
 pub mod dns;
 pub mod forwarded;
 pub mod grants;
+pub mod issues;
 pub mod paths;
 pub mod segments;
 pub mod sni;
@@ -64,6 +68,8 @@ pub struct WapControlPlane<EstablisherType: UplinkEstablisher, ResolverType: Dns
     pub grant: GrantManager,
     /// Public segments for all (src, dst) pairs currently in use.
     pub segments: SegmentManager,
+    /// The known path issues.
+    pub issues: IssueManager,
     /// Combines public and granted segments into paths.
     pub paths: PathManager,
     /// Uplinks towards the WAGs, keyed by the (path, WAG) pair they were established for.
@@ -76,6 +82,7 @@ impl<T: UplinkEstablisher, R: DnsResolver> WapControlPlane<T, R> {
     pub fn new(
         grant: GrantManager,
         segments: SegmentManager,
+        issues: IssueManager,
         paths: PathManager,
         uplinks: UplinkManager<T>,
         dns: DnsManager<R>,
@@ -83,19 +90,21 @@ impl<T: UplinkEstablisher, R: DnsResolver> WapControlPlane<T, R> {
         Self {
             grant,
             segments,
+            issues,
             paths,
             uplinks,
             dns,
         }
     }
 
-    /// Runs the maintenance loops of every component that has one.
+    /// Runs the loops of every component that has one.
     ///
     /// Never returns, unless one of the loops panics.
     pub async fn run(&self) {
         tokio::join!(
             self.grant.run(),
             self.segments.run(),
+            self.issues.run(),
             self.uplinks.run(),
             self.dns.run()
         );
@@ -107,6 +116,7 @@ impl<T: UplinkEstablisher, R: DnsResolver> Clone for WapControlPlane<T, R> {
         Self {
             grant: self.grant.clone(),
             segments: self.segments.clone(),
+            issues: self.issues.clone(),
             paths: self.paths.clone(),
             uplinks: self.uplinks.clone(),
             dns: self.dns.clone(),

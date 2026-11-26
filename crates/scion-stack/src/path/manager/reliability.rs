@@ -14,11 +14,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use crate::path::{manager::algo::exponential_decay, types::Score};
+use scion_path_selection::{half_life::HalfLife, score::Score};
 
 /// Duration after which the reliability score decays to half its value.
 /// After 20 half-lives, the score approaches zero.
-const EXPONENTIAL_DECAY_HALFLIFE: Duration = Duration::from_secs(90); // Full decay in ~30 min
+const HALF_LIFE: HalfLife = HalfLife::new(Duration::from_secs(90)); // Full decay in ~30 min
 
 /// Reliability score for a path
 ///
@@ -34,12 +34,12 @@ pub(crate) struct ReliabilityScore {
 impl ReliabilityScore {
     /// Returns the current reliability score, decayed to `now`.
     pub fn score(&self, now: SystemTime) -> Score {
-        Score::new_clamped(exponential_decay(
-            self.score,
-            now.duration_since(self.last_updated)
-                .unwrap_or_else(|_| Duration::from_secs(0)),
-            EXPONENTIAL_DECAY_HALFLIFE,
-        ))
+        let elapsed = now
+            .duration_since(self.last_updated)
+            .unwrap_or_else(|_| Duration::from_secs(0));
+        let decayed = HALF_LIFE.decay(self.score, elapsed);
+
+        Score::new_clamped(decayed)
     }
 
     /// Creates a new `ReliabilityScore` with initial score of 0.0

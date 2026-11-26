@@ -23,36 +23,17 @@
 
 use std::{collections::BTreeMap, fmt::Display, sync::Arc, time::SystemTime};
 
+use scion_path_selection::{score::Score, scoring::PathScoring};
 use sciparse::dataplane_path::view::ScionDpPathView;
 
-use crate::path::types::{PathManagerPath, Score};
-
-/// Trait for scoring paths based on specific metrics.
-///
-/// Implementors provide a method to score a path, returning a floating point score between -1.0 and
-/// 1.0. Higher scores indicate more preferred paths.
-///
-/// Scores from multiple implementations are aggregated to form a composite path score, which is
-/// used for selecting a preferred path.
-pub(crate) trait PathScoring: 'static + Send + Sync {
-    /// Name of the metric being scored.
-    /// Used for debugging path scoring decisions.
-    fn metric_name(&self) -> &'static str;
-    /// Scores the given path, returning a floating point score.
-    ///
-    /// Higher scores indicate more preferred paths.
-    ///
-    /// `path` - The path to score.
-    /// `now` - The current system time for time sensitive scores.
-    fn score(&self, path: &PathManagerPath, now: SystemTime) -> Score;
-}
+use crate::path::types::PathManagerPath;
 
 /// Scores paths based on their length with a 0.02 penalty per hop.
 ///
 /// Shorter paths receive slightly higher scores.
 struct PathLengthScorer;
 
-impl PathScoring for PathLengthScorer {
+impl PathScoring<PathManagerPath> for PathLengthScorer {
     fn metric_name(&self) -> &'static str {
         "Path Length"
     }
@@ -81,7 +62,7 @@ impl PathScoring for PathLengthScorer {
 /// Without this scorer, path issues will be ignored in path selection.
 pub(crate) struct PathReliabilityScorer;
 
-impl PathScoring for PathReliabilityScorer {
+impl PathScoring<PathManagerPath> for PathReliabilityScorer {
     fn metric_name(&self) -> &'static str {
         "Reliability"
     }
@@ -94,7 +75,7 @@ impl PathScoring for PathReliabilityScorer {
 /// Aggregates multiple path scorers into a single scoring function.
 #[derive(Clone)]
 pub(crate) struct PathScorer {
-    scorers: Vec<(Arc<dyn PathScoring>, f32)>,
+    scorers: Vec<(Arc<dyn PathScoring<PathManagerPath>>, f32)>,
 }
 
 impl Default for PathScorer {
@@ -146,7 +127,7 @@ impl PathScorer {
     /// The impact weight does not need to sum to 1.0 across all scorers.
     #[cfg(test)]
     #[must_use]
-    pub fn with_scorer(mut self, scorer: impl PathScoring + 'static, impact: f32) -> Self {
+    pub fn with_scorer(mut self, scorer: impl PathScoring<PathManagerPath>, impact: f32) -> Self {
         self.scorers.push((Arc::new(scorer), impact));
         self
     }

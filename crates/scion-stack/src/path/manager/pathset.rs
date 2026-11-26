@@ -22,6 +22,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+use scion_path_selection::issues::IssueMarker;
 use scion_sdk_utils::backoff::ExponentialBackoff;
 use sciparse::{
     identifier::isd_asn::IsdAsn,
@@ -41,7 +42,7 @@ use crate::path::{
     PathStrategy,
     fetcher::traits::{PathFetchError, PathFetcher},
     manager::{
-        MultiPathManager, MultiPathManagerConfig, MultiPathManagerRef, issues::IssueMarker,
+        MultiPathManager, MultiPathManagerConfig, MultiPathManagerRef,
         reliability::ReliabilityScore,
     },
     types::PathManagerPath,
@@ -1317,8 +1318,9 @@ mod tests {
         /// Decisions around active path replacement
         mod active_path_replacement {
 
+            use scion_path_selection::score::Score;
+
             use super::*;
-            use crate::path::types::Score;
             // ACTIVE PATH REPLACEMENT
 
             // If active path is near expiry, and another valid path is available, it should be
@@ -1932,8 +1934,9 @@ mod tests {
         }
 
         mod merge_algo {
+            use scion_path_selection::{score::Score, scoring::PathScoring};
+
             use super::*;
-            use crate::path::{scoring::PathScoring, types::Score};
 
             fn make_path_vec(fpr_base: u16, count: u16) -> Vec<PathManagerPath> {
                 (0..count)
@@ -1974,16 +1977,12 @@ mod tests {
                 struct TestScorer {
                     keep: Vec<DpPathFingerprint>,
                 }
-                impl PathScoring for TestScorer {
+                impl PathScoring<PathManagerPath> for TestScorer {
                     fn metric_name(&self) -> &'static str {
                         "test"
                     }
 
-                    fn score(
-                        &self,
-                        path: &PathManagerPath,
-                        _now: SystemTime,
-                    ) -> crate::path::types::Score {
+                    fn score(&self, path: &PathManagerPath, _now: SystemTime) -> Score {
                         if self.keep.contains(&path.path.fingerprint()) {
                             Score::new_clamped(1.0)
                         } else {
@@ -2027,16 +2026,12 @@ mod tests {
                 struct TestScorer {
                     existing_fps: Vec<DpPathFingerprint>,
                 }
-                impl PathScoring for TestScorer {
+                impl PathScoring<PathManagerPath> for TestScorer {
                     fn metric_name(&self) -> &'static str {
                         "test"
                     }
 
-                    fn score(
-                        &self,
-                        path: &PathManagerPath,
-                        _now: SystemTime,
-                    ) -> crate::path::types::Score {
+                    fn score(&self, path: &PathManagerPath, _now: SystemTime) -> Score {
                         if self.existing_fps.contains(&path.path.fingerprint()) {
                             Score::new_clamped(0.0)
                         } else {

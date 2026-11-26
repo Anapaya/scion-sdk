@@ -62,6 +62,7 @@ use std::{
 };
 
 use scc::HashIndex;
+use scion_path_selection::issues::{IssueKind, IssueMarker, IssueMarkerTarget};
 use scion_sdk_utils::backoff::BackoffConfig;
 use sciparse::{
     dataplane_path::view::ScionDpPathViewRef, identifier::isd_asn::IsdAsn, path::ScionPath,
@@ -77,7 +78,6 @@ use crate::{
             traits::{PathFetchError, PathFetcher},
         },
         manager::{
-            issues::{IssueKind, IssueMarker, IssueMarkerTarget, SendError},
             pathset::{PathSet, PathSetHandle, PathSetTask},
             traits::{PathManager, PathPrefetcher, PathWaitError, SyncPathManager},
         },
@@ -86,10 +86,6 @@ use crate::{
     stack::{ScionSocketSendError, scmp_handler::ScmpErrorReceiver, socket::SendErrorReceiver},
 };
 
-mod algo;
-/// Path issue definitions, including mapping issues to affected targets and their respective
-/// penalties
-mod issues;
 /// Pathsets manage paths for a specific src-dst pair.
 mod pathset;
 /// Path reliability tracking
@@ -437,21 +433,18 @@ impl<F: PathFetcher> MultiPathManager<F> {
 
     /// Reports a path issue to the issue manager.
     pub(crate) fn report_path_issue(&self, timestamp: SystemTime, issue: IssueKind) {
-        let Some(applies_to) = issue.target_type() else {
-            // Not a path issue we care about
+        let Some(issue_marker) = IssueMarker::from_issue(&issue, timestamp) else {
+            // The issue has no target.
             return;
         };
 
-        if matches!(applies_to, IssueMarkerTarget::DestinationNetwork { .. }) {
-            // We can't handle dst network issues in a global path manager
+        // Drop a destination network issue, because a global path manager cannot handle it.
+        if matches!(
+            issue_marker.target,
+            IssueMarkerTarget::DestinationNetwork { .. }
+        ) {
             return;
         }
-
-        let issue_marker = IssueMarker {
-            target: applies_to,
-            timestamp,
-            penalty: issue.penalty(),
-        };
 
         // Push to issues cache
         {
@@ -480,7 +473,7 @@ impl<F: PathFetcher> ScmpErrorReceiver for MultiPathManager<F> {
 
 impl<F: PathFetcher> SendErrorReceiver for MultiPathManager<F> {
     fn report_send_error(&self, error: &ScionSocketSendError) {
-        if let Some(send_error) = SendError::from_socket_send_error(error) {
+        if let Some(send_error) = error.path_issue() {
             self.report_path_issue(SystemTime::now(), IssueKind::Socket { err: send_error });
         }
     }
@@ -602,7 +595,7 @@ impl PathIssueManager {
     /// If a similar issue, applying to the same Path is seen in the deduplication window, it will
     /// be ignored.
     pub fn add_issue(&mut self, issue: IssueKind, marker: IssueMarker) {
-        let id = issue.dedup_id(&marker.target);
+        let id = issue.dedup_id(&marker);
 
         // Check if we already have this issue
         if let Some(existing_marker) = self.cache.get(&id) {
@@ -836,12 +829,12 @@ mod tests {
 
     mod issue_handling {
         use scc::HashIndex;
+        use scion_path_selection::{issues::SendError, score::Score};
         use sciparse::identifier::{asn::Asn, isd::Isd};
 
         use super::*;
-        use crate::path::{
-            manager::{MultiPathManagerInner, PathIssueManager, reliability::ReliabilityScore},
-            types::Score,
+        use crate::path::manager::{
+            MultiPathManagerInner, PathIssueManager, reliability::ReliabilityScore,
         };
 
         // When an issue is ingested, affected paths should have their reliability scores
@@ -861,20 +854,16 @@ mod tests {
 
             // Create an issue targeting the first hop of the first path
             let issue = IssueKind::Socket {
-                err: SendError::FirstHopUnreachable {
-                    isd_asn: first_path.path.src_ia(),
-                    interface_id: first_path.path.first_egress_interface().unwrap().id,
-                    address: None,
-                    msg: "test".into(),
-                },
+                err: SendError::first_hop_unreachable(
+                    first_path.path.src_ia(),
+                    first_path.path.first_egress_interface().unwrap().id,
+                    None,
+                    "test",
+                ),
             };
 
             let penalty = Score::new_clamped(-0.3);
-            let marker = IssueMarker {
-                target: issue.target_type().unwrap(),
-                timestamp: BASE_TIME,
-                penalty,
-            };
+            let marker = IssueMarker::new(issue.target_type().unwrap(), BASE_TIME, penalty);
 
             {
                 let mut issues_guard = mgr.0.issue_manager.lock().unwrap();
@@ -926,22 +915,17 @@ mod tests {
             };
             let mgr = MultiPathManager(Arc::new(mgr_inner));
 
-            let issue_marker = IssueMarker {
-                target: IssueMarkerTarget::FirstHop {
+            let issue_marker = IssueMarker::new(
+                IssueMarkerTarget::FirstHop {
                     isd_asn: SRC_ADDR.isd_asn(),
                     egress_interface: 1,
                 },
-                timestamp: BASE_TIME,
-                penalty: Score::new_clamped(-0.3),
-            };
+                BASE_TIME,
+                Score::new_clamped(-0.3),
+            );
 
             let issue = IssueKind::Socket {
-                err: SendError::FirstHopUnreachable {
-                    isd_asn: SRC_ADDR.isd_asn(),
-                    interface_id: 1,
-                    address: None,
-                    msg: "test".into(),
-                },
+                err: SendError::first_hop_unreachable(SRC_ADDR.isd_asn(), 1, None, "test"),
             };
 
             // Add issue first time
@@ -954,10 +938,11 @@ mod tests {
             assert_eq!(cache_size_1, 1);
 
             // Add same issue within dedup window (should be ignored)
-            let issue_marker_2 = IssueMarker {
-                timestamp: BASE_TIME + Duration::from_secs(1), // Within 10s window
-                ..issue_marker.clone()
-            };
+            let issue_marker_2 = IssueMarker::new(
+                issue_marker.target,
+                BASE_TIME + Duration::from_secs(1), // Within 10s window
+                issue_marker.penalty,
+            );
             mgr.0
                 .issue_manager
                 .lock()
@@ -973,10 +958,11 @@ mod tests {
             );
 
             // Add same issue outside dedup window (should be added)
-            let issue_marker_3 = IssueMarker {
-                timestamp: BASE_TIME + Duration::from_secs(11), // Outside 10s window
-                ..issue_marker
-            };
+            let issue_marker_3 = IssueMarker::new(
+                issue_marker.target,
+                BASE_TIME + Duration::from_secs(11), // Outside 10s window
+                issue_marker.penalty,
+            );
             mgr.0
                 .issue_manager
                 .lock()
@@ -1007,22 +993,17 @@ mod tests {
             path_set.maintain(BASE_TIME, &mgr).await;
 
             // Create an issue
-            let issue_marker = IssueMarker {
-                target: IssueMarkerTarget::FirstHop {
+            let issue_marker = IssueMarker::new(
+                IssueMarkerTarget::FirstHop {
                     isd_asn: SRC_ADDR.isd_asn(),
                     egress_interface: 1,
                 },
-                timestamp: BASE_TIME,
-                penalty: Score::new_clamped(-0.5),
-            };
+                BASE_TIME,
+                Score::new_clamped(-0.5),
+            );
 
             let issue = IssueKind::Socket {
-                err: SendError::FirstHopUnreachable {
-                    isd_asn: SRC_ADDR.isd_asn(),
-                    interface_id: 1,
-                    address: None,
-                    msg: "test".into(),
-                },
+                err: SendError::first_hop_unreachable(SRC_ADDR.isd_asn(), 1, None, "test"),
             };
 
             // Add to manager's issue cache
@@ -1076,21 +1057,16 @@ mod tests {
             let active_fp = path_set.shared.active_path.load().as_ref().unwrap().1;
 
             // Create a severe issue targeting the active path
-            let issue_marker = IssueMarker {
-                target: IssueMarkerTarget::FullPath {
+            let issue_marker = IssueMarker::new(
+                IssueMarkerTarget::FullPath {
                     fingerprint: active_fp,
                 },
-                timestamp: BASE_TIME,
-                penalty: Score::new_clamped(-1.0), // Severe penalty
-            };
+                BASE_TIME,
+                Score::new_clamped(-1.0), // Severe penalty
+            );
 
             let issue = IssueKind::Socket {
-                err: SendError::FirstHopUnreachable {
-                    isd_asn: SRC_ADDR.isd_asn(),
-                    interface_id: 1,
-                    address: None,
-                    msg: "test".into(),
-                },
+                err: SendError::first_hop_unreachable(SRC_ADDR.isd_asn(), 1, None, "test"),
             };
 
             // Add issue
@@ -1130,22 +1106,17 @@ mod tests {
             let active_fp = path_set.shared.active_path.load().as_ref().unwrap().1;
 
             // add issue to active path to lower its score
-            let issue_marker = IssueMarker {
-                target: IssueMarkerTarget::FullPath {
+            let issue_marker = IssueMarker::new(
+                IssueMarkerTarget::FullPath {
                     fingerprint: active_fp,
                 },
-                timestamp: BASE_TIME,
-                penalty: Score::new_clamped(-0.8),
-            };
+                BASE_TIME,
+                Score::new_clamped(-0.8),
+            );
 
             mgr.0.issue_manager.lock().unwrap().add_issue(
                 IssueKind::Socket {
-                    err: SendError::FirstHopUnreachable {
-                        isd_asn: SRC_ADDR.isd_asn(),
-                        interface_id: 1,
-                        address: None,
-                        msg: "test".into(),
-                    },
+                    err: SendError::first_hop_unreachable(SRC_ADDR.isd_asn(), 1, None, "test"),
                 },
                 issue_marker,
             );
@@ -1214,22 +1185,22 @@ mod tests {
 
             // Add more issues than max_size
             for i in 0..20u16 {
-                let issue_marker = IssueMarker {
-                    target: IssueMarkerTarget::FirstHop {
+                let issue_marker = IssueMarker::new(
+                    IssueMarkerTarget::FirstHop {
                         isd_asn: IsdAsn::new(Isd(1), Asn(1)),
                         egress_interface: i,
                     },
-                    timestamp: BASE_TIME + Duration::from_secs(u64::from(i)),
-                    penalty: Score::new_clamped(-0.1),
-                };
+                    BASE_TIME + Duration::from_secs(u64::from(i)),
+                    Score::new_clamped(-0.1),
+                );
 
                 let issue = IssueKind::Socket {
-                    err: SendError::FirstHopUnreachable {
-                        isd_asn: IsdAsn::new(Isd(1), Asn(1)),
-                        interface_id: i,
-                        address: None,
-                        msg: "test".into(),
-                    },
+                    err: SendError::first_hop_unreachable(
+                        IsdAsn::new(Isd(1), Asn(1)),
+                        i,
+                        None,
+                        "test",
+                    ),
                 };
 
                 issue_mgr.add_issue(issue, issue_marker);

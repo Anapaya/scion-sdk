@@ -39,6 +39,7 @@ x25519-dalek = { workspace = true }
 axum-connect-rpc = { workspace = true }
 endhost-api = { workspace = true }
 endhost-api-models = { workspace = true }
+scion-path-selection = { workspace = true }
 scion-protobuf = { workspace = true }
 scion-sdk-observability = { workspace = true }
 scion-sdk-token-validator = { workspace = true }

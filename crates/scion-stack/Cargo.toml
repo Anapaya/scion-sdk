@@ -30,6 +30,7 @@ rand = { workspace = true }
 reqwest = { workspace = true }
 reqwest-connect-rpc = { workspace = true }
 scc = { workspace = true }
+scion-path-selection = { workspace = true }
 scion-quic = { workspace = true }
 scion-sdk-buffer-pool = { workspace = true }
 scion-sdk-utils = { workspace = true }

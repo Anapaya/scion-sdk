@@ -37,6 +37,7 @@ use sciparse::{
 
 use crate::pg_wap::{
     grants::{DstGrant, GrantManager, GrantedSegmentId, SegmentGrantGuard, TargetGrantGuard},
+    issues::IssueManager,
     segments::{PairGuard, SegmentManager, SegmentStoreId, SegmentsIter},
     sni::{CustomerDomainRef, WapSNI},
 };
@@ -51,18 +52,30 @@ pub struct PathManager(Arc<PathManagerInner>);
 struct PathManagerInner {
     segments: SegmentManager,
     grant: GrantManager,
+    issues: IssueManager,
 }
 
 impl PathManager {
     /// Creates a path manager on top of the given segment sources.
-    pub fn new(segments: SegmentManager, grant: GrantManager) -> Self {
-        Self(Arc::new(PathManagerInner { segments, grant }))
+    ///
+    /// The manager ranks the paths by the penalties from `issues`.
+    pub fn new(segments: SegmentManager, grant: GrantManager, issues: IssueManager) -> Self {
+        Self(Arc::new(PathManagerInner {
+            segments,
+            grant,
+            issues,
+        }))
     }
 
     /// Returns the best path from the given source ISD-ASN to the destination ISD-ASN.
     ///
     /// This combines public segments in the segment manager and the granted segments for the
     /// given client IP and destination SNI.
+    ///
+    /// The best path has the least penalty from the issue manager, so a path with a penalty loses
+    /// to every path without one.
+    ///
+    /// Of equal penalties, the path with the fewest hops wins.
     ///
     /// Returns the best path and the segments that make up the path.
     /// Returns None if no path could be found.
@@ -102,6 +115,9 @@ impl PathManager {
             }));
         }
 
+        // Read the issues before the lock below, and only once for all candidate paths.
+        let penalties = self.0.issues.penalties(src, dst);
+
         // Get all public segments for the (src, dst) pair. This holds a lock on the store's entry
         // bucket, so nothing below may await on the segment manager again.
         // XXX(performance): This needs to be optimized to avoid blocking when we scale up.
@@ -131,9 +147,8 @@ impl PathManager {
                     .map(InputSegment::new_non_core),
             );
 
-        // TODO: This will have to start taking path issues into account, either in the
-        // scoring function, or when selecting the best solution from the graph.
-        let Some((path, fps)) = best_solution(src, dst, inputs, |_| true) else {
+        let rank = |path: &ScionPath, _: &[SegmentFp]| Some(penalties.penalty(path, now));
+        let Some((path, fps)) = best_solution(src, dst, inputs, rank) else {
             return Ok(None);
         };
 
@@ -185,9 +200,9 @@ impl PathManager {
         // them. Require the exact same segments in the same order, so the refreshed path is
         // interchangeable with the one it replaces.
         let expected: Vec<SegmentFp> = used.segments.iter().map(SegmentSourceId::fp).collect();
-        let (path, _segment_fps) =
-            best_solution(used.src, used.dst, inputs, |fps| fps == &expected[..])
-                .context("Refreshed segments did not combine into a path")?;
+        let rank = |_: &ScionPath, fps: &[SegmentFp]| (fps == &expected[..]).then_some(0.0);
+        let (path, _segment_fps) = best_solution(used.src, used.dst, inputs, rank)
+            .context("Refreshed segments did not combine into a path")?;
 
         Ok(UsedPath {
             path,
@@ -304,25 +319,50 @@ pub enum BestPathError {
     Other(#[from] anyhow::Error),
 }
 
-/// Combines `inputs` into the cheapest loop free path from `src` to `dst` that `accept`ed.
+/// A combined path with the fingerprints of the segments that it combines.
+type Solution = (ScionPath, ArrayVec<[SegmentFp; 3]>);
+
+/// Combines `inputs` into the loop free path from `src` to `dst` with the highest score.
 ///
-/// Solutions are returned by the graph in ascending cost, so the first match is the best one.
+/// `rank` returns `None` to reject a solution, or its score, 0.0 or less. Of equal scores, the
+/// path with the fewest hops wins.
 fn best_solution<'segments>(
     src: IsdAsn,
     dst: IsdAsn,
     inputs: impl Iterator<Item = InputSegment<'segments, sciparse::segment::SignedAsEntry>>,
-    accept: impl Fn(&[SegmentFp]) -> bool,
-) -> Option<(ScionPath, ArrayVec<[SegmentFp; 3]>)> {
+    rank: impl Fn(&ScionPath, &[SegmentFp]) -> Option<f32>,
+) -> Option<Solution> {
     // Build a graph of all segments and find all paths from src to dst, using the number of
     // hops as the cost function.
     let mut graph = MultiGraph::new(number_of_hops);
     graph.add_segments(inputs);
 
-    graph
-        .get_paths(src, dst)
+    // Keep the first solution with the highest score. The graph returns the solutions by
+    // ascending hop count, so the first of equal scores has the fewest hops.
+    let mut best: Option<(f32, Solution)> = None;
+    let solutions = graph.get_paths(src, dst);
+    for (path, fps) in solutions
         .iter()
         .filter_map(|solution| solution.path().ok().flatten())
-        .find(|(_, fps)| accept(fps))
+    {
+        let Some(score) = rank(&path, &fps) else {
+            continue;
+        };
+
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, (path, fps)));
+        }
+
+        // Stop at a score of 0.0, because no later solution can beat it.
+        if score >= 0.0 {
+            break;
+        }
+    }
+
+    best.map(|(_, solution)| solution)
 }
 
 /// Finds which of the two sources the segment `fp` refers to was taken from.
@@ -848,5 +888,103 @@ mod tests {
             .expect("path combination succeeds")
             .expect("an AS local path always exists");
         assert!(used.segments.is_empty());
+    }
+
+    mod ranking {
+        use super::*;
+        use crate::pg_wap::test_util::{
+            LONG_UP_IFS, UP_IFS, first_hop_issue, interface_down_issue, long_up_segment,
+        };
+
+        #[tokio::test]
+        async fn should_return_a_longer_path_without_a_penalty_over_a_shorter_path_with_one() {
+            let fixture = two_path_fixture();
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), UP_IFS.1), at(0));
+
+            assert_eq!(
+                best_segment(&fixture).await,
+                SegmentSourceId::Auth(granted_id(&long_up_segment(0)))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_return_the_least_penalized_path_when_every_path_has_a_penalty() {
+            let fixture = two_path_fixture();
+            fixture
+                .issues
+                .report(&interface_down_issue(leaf_ia(), UP_IFS.1), at(0));
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), LONG_UP_IFS.3), at(0));
+
+            assert_eq!(
+                best_segment(&fixture).await,
+                SegmentSourceId::Auth(granted_id(&long_up_segment(0))),
+                "the long path at -0.4 beats the short path at -1.0"
+            );
+        }
+
+        #[tokio::test]
+        async fn should_return_the_path_with_the_fewest_hops_among_paths_with_equal_penalties() {
+            let fixture = two_path_fixture();
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), UP_IFS.1), at(0));
+            fixture
+                .issues
+                .report(&first_hop_issue(leaf_ia(), LONG_UP_IFS.3), at(0));
+
+            assert_eq!(
+                best_segment(&fixture).await,
+                SegmentSourceId::Auth(granted_id(&up_segment(0)))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_rebuild_a_path_whose_segments_carry_an_issue() {
+            let fixture = two_path_fixture();
+            let used = best_path(&fixture).await;
+            fixture
+                .issues
+                .report(&interface_down_issue(leaf_ia(), UP_IFS.1), at(0));
+
+            let refreshed = fixture
+                .paths
+                .refresh_path(&used, at(0))
+                .await
+                .expect("the path still combines");
+
+            assert_eq!(refreshed.segments, used.segments);
+        }
+
+        /// A fixture with a granted short path over [`up_segment`], and a granted path one hop
+        /// longer over [`long_up_segment`], both from [`leaf_ia`] to [`core_ia`].
+        fn two_path_fixture() -> Fixture {
+            let fixture = Fixture::new(MockFetcher::empty(), Duration::from_secs(100));
+            fixture.grant_non_core(vec![up_segment(0), long_up_segment(0)], at(0));
+
+            fixture
+        }
+
+        async fn best_path(fixture: &Fixture) -> UsedPath {
+            fixture
+                .paths
+                .best_path(client_ip(), &sni(), leaf_ia(), core_ia(), at(0))
+                .await
+                .expect("path combination succeeds")
+                .expect("the granted segments yield a path")
+        }
+
+        /// The granted segment that the best path consists of.
+        async fn best_segment(fixture: &Fixture) -> SegmentSourceId {
+            let used = best_path(fixture).await;
+            let [segment] = used.segments.as_slice() else {
+                panic!("an up path consists of one segment: {:?}", used.segments);
+            };
+
+            segment.clone()
+        }
     }
 }
