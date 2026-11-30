@@ -135,7 +135,7 @@ def format_version(version: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in version)
 
 
-def linux_libraries(out_dir: Path) -> None:
+def linux_libraries(out_dir: Path, profile: str = CARGO_PROFILE) -> None:
     """Builds the desktop Linux x86-64 libraries for the JVM jar, in their JNA folder.
 
     Only for the JVM jar. Gradle builds the Android libraries with the NDK, on the Mac.
@@ -151,7 +151,7 @@ def linux_libraries(out_dir: Path) -> None:
                 "rustc",
                 "--locked",
                 "--profile",
-                CARGO_PROFILE,
+                profile,
                 "--target",
                 LINUX_TRIPLE,
                 "-p",
@@ -164,7 +164,7 @@ def linux_libraries(out_dir: Path) -> None:
         library = (
             target_dir
             / LINUX_TRIPLE
-            / CARGO_PROFILE
+            / profile
             / JVM_LIBRARIES["linux-x86-64"].format(module.library)
         )
         objdump = subprocess.run(
@@ -443,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         "linux-libraries", help="build the desktop Linux libraries for the JVM jar"
     )
     linux_parser.add_argument("out", type=Path, help="the folder for the JNA folders")
+    linux_parser.add_argument(
+        "--cargo-profile",
+        default=CARGO_PROFILE,
+        help=f"the cargo profile of the libraries (default: {CARGO_PROFILE})",
+    )
 
     abi_help = "the Android ABIs of the AAR (repeatable, default: all of a release)"
     publish_parser = subcommands.add_parser(
@@ -491,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "version":
             print(sdk_version(cargo_metadata()))
         elif args.command == "linux-libraries":
-            linux_libraries(args.out)
+            linux_libraries(args.out, args.cargo_profile)
         elif args.command == "publish":
             abis = tuple(args.android_abi) if args.android_abi else None
             publish(

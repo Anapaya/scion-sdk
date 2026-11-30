@@ -17,6 +17,7 @@ import gobley.gradle.Variant
 import gobley.gradle.cargo.dsl.CargoExtension
 import gobley.gradle.cargo.dsl.jvm
 import gobley.gradle.cargo.profiles.CargoProfile
+import gobley.gradle.cargo.tasks.CargoInstallTask
 import gobley.gradle.rust.targets.RustTarget
 import gobley.gradle.uniffi.dsl.UniFfiExtension
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
@@ -95,8 +96,17 @@ configure<CargoExtension> {
     jvmVariant = Variant.Release
     nativeVariant = Variant.Release
     // The kmp profile of the endhost/public workspace. Its release profile
-    // serves every other crate.
-    release { profile = CargoProfile("kmp") }
+    // serves every other crate. -Pscion.cargoProfile=kmp-fast builds without
+    // LTO.
+    release {
+        profile = CargoProfile(providers.gradleProperty("scion.cargoProfile").getOrElse("kmp"))
+    }
+    // -Pscion.installRustTargets=false skips the `rustup target add` task
+    // before each build. Then each Rust target of the build must already be
+    // installed, or cargo fails.
+    providers.gradleProperty("scion.installRustTargets").orNull?.let {
+        installTargetBeforeBuild = it.toBooleanStrict()
+    }
     builds.jvm {
         // native-jar-combiner puts every JVM library into the main jar.
         embedRustLibrary = false
@@ -116,6 +126,16 @@ configure<UniFfiExtension> {
         build = RustTarget(NativeTarget.host.rustTriple)
         variant = Variant.Release
     }
+}
+
+// Each module installs uniffi-bindgen with `cargo install`, which builds in
+// CARGO_TARGET_DIR if it is set. Two installs in one folder at the same time
+// fail, so each module gets its own folder.
+tasks.withType<CargoInstallTask>().configureEach {
+    additionalEnvironment.put(
+        "CARGO_TARGET_DIR",
+        layout.buildDirectory.dir("cargo-install-target").map { it.asFile.path },
+    )
 }
 
 configure<LibraryExtension> {

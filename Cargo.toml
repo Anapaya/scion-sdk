@@ -253,3 +253,10 @@ lto = true
 codegen-units = 1
 strip = "debuginfo"
 panic = "unwind"
+
+# The kmp profile without LTO. It builds much faster, for checks that do not
+# make a release.
+[profile.kmp-fast]
+inherits = "kmp"
+lto = false
+codegen-units = 16
