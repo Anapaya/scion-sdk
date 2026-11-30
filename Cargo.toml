@@ -221,6 +221,7 @@ ignored = ["foldhash", "anapaya-ead-api", "anapaya-ead-client"]
 [profile.ci]
 inherits = "dev"            # https://doc.rust-lang.org/cargo/reference/profiles.html#dev
 incremental = false         # Disable incremental compilation to allow caching dependencies
+debug = "line-tables-only"  # Reduce the size of CI builds; backtraces keep file and line
 
 # Profile for inspecting generated assembly with full inlining across crate boundaries
 [profile.asm]
