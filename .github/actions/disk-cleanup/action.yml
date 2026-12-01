@@ -22,7 +22,7 @@ runs:
         /usr/local/share/chromium
         /opt/microsoft
         /opt/google
-        /opt/hostedtoolcache/CodeQ
+        /opt/hostedtoolcache/CodeQL
         /opt/az
         /usr/local/share/powershell
     - name: Disk space after cleanup
