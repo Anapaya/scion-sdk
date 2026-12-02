@@ -703,6 +703,17 @@ mod tests {
 
         let sender_socket = bound_socket().await;
         let receiver_socket = bound_socket().await;
+        // On loopback, the flush sends without a pause, so the receive task below runs only
+        // after it. The receive buffer must hold every datagram, or the kernel drops some. The
+        // kernel uses more memory than the payload for each datagram, so the default buffer is
+        // not always large enough.
+        let receiver = socket2::SockRef::from(&receiver_socket);
+        receiver.set_recv_buffer_size(1 << 20).unwrap();
+        let receive_buffer = receiver.recv_buffer_size().unwrap();
+        assert!(
+            receive_buffer >= 2 * PACKETS * LARGE_PACKET_SIZE,
+            "the receive buffer of {receive_buffer} bytes is too small for the test"
+        );
         let target = receiver_socket.local_addr().unwrap();
         let mut sender = TestSender::<LARGE_PACKET_SIZE>::new(&sender_socket).unwrap();
 
@@ -712,8 +723,7 @@ mod tests {
             sender.try_queue_packet(packet, target).unwrap();
         }
 
-        // Receive concurrently with the flush: the datagrams together exceed the receive
-        // buffer, and a lost one has to fail the test rather than block it forever.
+        // A task with a timeout, so that a lost datagram fails the test rather than blocking it.
         let receive = tokio::spawn(async move {
             let mut buf = [0u8; LARGE_PACKET_SIZE];
             let mut received = Vec::with_capacity(PACKETS);
