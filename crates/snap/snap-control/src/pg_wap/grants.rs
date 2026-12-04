@@ -1358,11 +1358,12 @@ impl DstGrant {
 
     /// Returns the ISD-ASes where a granted segment starts or ends, without `local_as`.
     ///
-    /// A client grants hidden segments for one gateway, and a granted segment starts or ends in the
-    /// AS of that gateway. So if DNS resolves a gateway domain to several gateways, the ones in
-    /// these ISD-ASes come first.
+    /// A client grants hidden segments for one PathGuard Web Gateway, and a granted segment starts
+    /// or ends in the AS of that PathGuard Web Gateway. So if DNS resolves a customer domain to
+    /// several PathGuard Web Gateways, the ones in these ISD-ASes come first.
     pub fn segment_ends(&self, local_as: IsdAsn) -> BTreeSet<IsdAsn> {
-        // Every path starts in the local AS, so an end there says nothing about the gateway.
+        // Every path starts in the local AS, so an end there says nothing about the
+        // PathGuard Web Gateway.
         self.iter_non_core_segments()
             .chain(self.iter_core_segments())
             .flat_map(|segment| [segment.first_ia(), segment.last_ia()])

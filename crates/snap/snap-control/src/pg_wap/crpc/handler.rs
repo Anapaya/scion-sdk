@@ -122,14 +122,14 @@ impl<Resolver: DnsResolver> ControlServiceAPIHandler for WapControlHandler<Resol
     ) -> Result<ResolveDomainResponse, ResolveDomainError> {
         let addrs = self
             .dns
-            .resolve_all(request.domain.gateway_domain().as_str(), now)
+            .resolve_all(request.domain.customer_domain().as_str(), now)
             .await
             .map_err(|err| {
                 match err {
                     DnsResolveError::NoAddresses(_) => {
                         ResolveDomainError::NotFound(format!(
                             "no SCION gateway for {}",
-                            request.domain
+                            request.domain.customer_domain()
                         ))
                     }
                     DnsResolveError::Lookup(err) => ResolveDomainError::Unavailable(err),
@@ -334,8 +334,8 @@ mod tests {
     #[tokio::test]
     async fn resolve_returns_each_gateway_isd_as_once() {
         let handler = handler_with_dns(10, |name| {
-            // The handler resolves the gateway domain, the same name the data plane resolves.
-            assert_eq!(name, "wg-wap.example.com");
+            // The handler resolves the customer domain, the same name the data plane resolves.
+            assert_eq!(name, "example.com");
             Ok(vec![
                 "1-ff00:0:110,10.0.0.1".parse().unwrap(),
                 "2-ff00:0:210,10.0.0.2".parse().unwrap(),
@@ -363,7 +363,10 @@ mod tests {
             .resolve_domain(resolve_request(), UNIX_EPOCH)
             .await
             .expect_err("the domain has no gateway");
-        assert!(matches!(err, ResolveDomainError::NotFound(_)), "{err:?}");
+        let ResolveDomainError::NotFound(message) = err else {
+            panic!("expected NotFound, got {err:?}");
+        };
+        assert_eq!(message, "no SCION gateway for example.com");
 
         let err = handler_with_dns(10, |_| {
             Err(DnsResolveError::Lookup(anyhow::anyhow!("timeout")))
