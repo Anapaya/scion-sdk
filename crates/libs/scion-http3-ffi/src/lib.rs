@@ -115,6 +115,7 @@ mod cancel;
 mod client;
 mod convert;
 mod error;
+mod logging;
 mod runtime;
 mod token;
 mod tunnel;
@@ -123,6 +124,7 @@ mod types;
 pub use cancel::CancelHandle;
 pub use client::ScionHttp3Client;
 pub use error::{ScionHttp3Error, TimeoutPhase};
+pub use logging::{LogLevel, LogSink, init_logging};
 pub use tunnel::Tunnel;
 pub use types::{
     AuthTokenSource, ClientConfig, DiscoveryConfig, DnsOverride, Header, HttpRequest, HttpResponse,

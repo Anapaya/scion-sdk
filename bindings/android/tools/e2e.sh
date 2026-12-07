@@ -31,6 +31,10 @@ FIXTURE_HOST="${FIXTURE_HOST:-10.0.2.2}"
 # Ten seconds, in tenths, matching what the JVM harness allows the same server before destroying it.
 SHUTDOWN_TIMEOUT_TENTHS=100
 
+# The test server logs the packets that the SNAP tunnel and the gateway drop. Overridable with
+# RUST_LOG.
+FIXTURE_RUST_LOG="${RUST_LOG:-warn,scion_h3_test_server=info,snap_tun=debug,snap_dataplane=debug}"
+
 LOG_DIR="${E2E_LOG_DIR:-$ANDROID_DIR/build/e2e}"
 FIXTURE_LOG="$LOG_DIR/fixture-snap.log"
 
@@ -76,7 +80,7 @@ stop_fixture() {
 trap stop_fixture EXIT
 
 echo "==> Starting the test server (snap underlay, control port $CONTROL_PORT)"
-"$FIXTURE_BINARY" \
+RUST_LOG="$FIXTURE_RUST_LOG" "$FIXTURE_BINARY" \
     --underlay snap \
     --advertise-ip "$FIXTURE_HOST" \
     --control-port "$CONTROL_PORT" \

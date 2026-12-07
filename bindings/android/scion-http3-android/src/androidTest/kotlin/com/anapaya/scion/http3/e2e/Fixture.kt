@@ -3,6 +3,7 @@
 package com.anapaya.scion.http3.e2e
 
 import android.content.Context
+import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import com.anapaya.scion.http3.ScionAddress
 import com.anapaya.scion.http3.ScionHttp3Authority
@@ -11,6 +12,9 @@ import com.anapaya.scion.http3.ScionHttp3Request
 import com.anapaya.scion.http3.ScionHttp3Response
 import com.anapaya.scion.http3.SnapConfig
 import com.anapaya.scion.http3.TrustAnchors
+import com.anapaya.scion.http3.uniffi.LogLevel
+import com.anapaya.scion.http3.uniffi.LogSink
+import com.anapaya.scion.http3.uniffi.initLogging
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.delay
@@ -25,10 +29,18 @@ import kotlin.time.Duration.Companion.seconds
 
 internal const val TEST_TIMEOUT_MILLIS = 180_000L
 
+/** The logs of the Rust library that go to logcat, overridable with the `rustLog` argument. */
+private const val DEFAULT_RUST_LOG = "info,scion_http3=debug,scion_stack=debug,snap_tun=debug"
+
 /**
  * The `scion-h3-test-server` used in the e2e tests.
  */
 object Fixture {
+    init {
+        val filter = InstrumentationRegistry.getArguments().getString("rustLog") ?: DEFAULT_RUST_LOG
+        check(initLogging(filter, Logcat)) { "rustLog '$filter' is not a valid RUST_LOG filter." }
+    }
+
     /** The `CONNECT` host the server answers with HTTP/1.1 inside the tunnel. */
     const val HTTP1_HOST = "http.invalid"
 
@@ -271,6 +283,24 @@ object Fixture {
     // second, and short enough that a server nobody started still says so promptly.
     private const val CONTROL_RETRY_WINDOW_MILLIS = 10_000
     private const val CONTROL_RETRY_DELAY_MILLIS = 500L
+
+    /** Writes the log lines of the Rust library to logcat. */
+    private object Logcat : LogSink {
+        override fun log(
+            level: LogLevel,
+            line: String,
+        ) {
+            val priority =
+                when (level) {
+                    LogLevel.TRACE -> Log.VERBOSE
+                    LogLevel.DEBUG -> Log.DEBUG
+                    LogLevel.INFO -> Log.INFO
+                    LogLevel.WARN -> Log.WARN
+                    LogLevel.ERROR -> Log.ERROR
+                }
+            Log.println(priority, "scion_http3", line)
+        }
+    }
 }
 
 /** `GET [path]` on the test server. */
