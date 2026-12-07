@@ -14,10 +14,13 @@
 
 //! A sans-io implementation of the WireGuard protocol.
 //!
-//! The crate implements the protocol state machine only. It reads no clock, it
-//! opens no socket, and it allocates no packet buffer. The caller passes the
-//! time into every method that needs it, and the caller owns the buffer that
-//! holds a message.
+//! The crate implements the protocol state machine. It reads no clock and
+//! it opens no socket. The caller passes the time into every method that needs
+//! it. [`TunnelState`] allocates no packet buffer: the caller owns the buffer
+//! that holds a message.
+//!
+//! [`queued::QueuedTunnel`] keeps the payloads of the caller while the tunnel
+//! holds no session.
 //!
 //! # Difference to WireGuard
 //!
@@ -43,6 +46,7 @@ mod crypto;
 mod session;
 
 pub mod handshake;
+pub mod queued;
 pub mod rate_limiter;
 pub mod timers;
 pub mod tunnel;
@@ -51,6 +55,8 @@ pub mod error;
 pub mod wire;
 
 pub use error::Error;
+pub use handshake::StaticKeypair;
 pub use tunnel::{
-    DATA_OVERHEAD, PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
+    DATA_OVERHEAD, MAX_PAYLOAD_LEN, PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction,
+    TunnelConfig, TunnelState,
 };

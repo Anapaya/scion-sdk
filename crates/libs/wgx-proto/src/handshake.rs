@@ -62,6 +62,111 @@ pub(crate) const MAC1_FROM_END: usize = 32;
 /// message.
 pub(crate) const MAC2_FROM_END: usize = 16;
 
+/// A static private key and its public key.
+///
+/// The constructor derives the public key from the private key. A peer that
+/// reads many initiations or builds many tunnels derives the public key only
+/// once.
+#[derive(Clone)]
+pub struct StaticKeypair {
+    private: StaticSecret,
+    public: PublicKey,
+}
+
+impl StaticKeypair {
+    /// Creates the key pair of `private`.
+    pub fn new(private: StaticSecret) -> Self {
+        let public = PublicKey::from(&private);
+        Self { private, public }
+    }
+
+    /// Returns the private key.
+    pub fn private(&self) -> &StaticSecret {
+        &self.private
+    }
+
+    /// Returns the public key.
+    pub fn public(&self) -> &PublicKey {
+        &self.public
+    }
+}
+
+impl std::fmt::Debug for StaticKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticKeypair")
+            .field("private", &"<redacted>")
+            .field("public", &self.public)
+            .finish()
+    }
+}
+
+/// The identity that a handshake initiation carries.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerIdentity {
+    /// The session index of the initiator.
+    pub peer_index: u32,
+    /// The static public key of the initiator.
+    pub peer_static_public: [u8; KEY_LEN],
+}
+
+/// Reads the identity of the initiator out of a handshake initiation.
+///
+/// A peer that holds one private key and many remote identities uses this to
+/// find the peer that an initiation belongs to. The function proves that the
+/// initiation is addressed to `keypair`, because the static public key of the
+/// initiator only opens under a key that the private key derives. It does not
+/// prove that the initiation is fresh; only `Handshake::consume_initiation`
+/// checks the timestamp.
+pub fn peer_identity(
+    keypair: &StaticKeypair,
+    packet: &HandshakeInit,
+) -> Result<PeerIdentity, Error> {
+    let static_private = keypair.private();
+    let static_public = keypair.public();
+
+    // BEGIN gotatun verbatim:
+    // https://github.com/mullvad/gotatun/blob/67de7d50fa9d6b83e64c6cee279b856f874c7f49/gotatun/src/noise/handshake.rs#L337-L374
+    let peer_index = packet.sender_idx.get();
+    // initiator.chaining_key = HASH(CONSTRUCTION)
+    let mut chaining_key = INITIAL_CHAIN_KEY;
+    // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
+    let mut hash = INITIAL_CHAIN_HASH;
+    hash = b2s_hash(&hash, static_public.as_bytes());
+    // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
+    let peer_ephemeral_public = PublicKey::from(packet.unencrypted_ephemeral);
+    // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
+    hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
+    // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
+    // initiator.chaining_key = HMAC(temp, 0x1)
+    chaining_key = b2s_hmac(
+        &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
+        &[0x01],
+    );
+    // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
+    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
+    let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+    // initiator.chaining_key = HMAC(temp, 0x1)
+    chaining_key = b2s_hmac(&temp, &[0x01]);
+    // key = HMAC(temp, initiator.chaining_key || 0x2)
+    let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+
+    let mut peer_static_public = [0u8; KEY_LEN];
+    // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
+    aead_open(
+        &mut peer_static_public,
+        &key,
+        0,
+        packet.encrypted_static.as_bytes(),
+        &hash,
+    )?;
+
+    Ok(PeerIdentity {
+        peer_index,
+        peer_static_public,
+    })
+    // END gotatun verbatim.
+}
+
 // BEGIN gotatun verbatim:
 // https://github.com/mullvad/gotatun/blob/67de7d50fa9d6b83e64c6cee279b856f874c7f49/gotatun/src/noise/handshake.rs#L167-L172
 #[derive(Debug)]
@@ -177,11 +282,14 @@ impl std::fmt::Debug for NoiseParams {
 
 impl NoiseParams {
     fn new(
-        static_private: StaticSecret,
+        static_keypair: StaticKeypair,
         peer_static_public: PublicKey,
         preshared_key: Option<[u8; KEY_LEN]>,
     ) -> Self {
-        let static_public = PublicKey::from(&static_private);
+        let StaticKeypair {
+            private: static_private,
+            public: static_public,
+        } = static_keypair;
         Self {
             static_shared: static_private.diffie_hellman(&peer_static_public),
             sending_mac1_key: b2s_hash(LABEL_MAC1, peer_static_public.as_bytes()),
@@ -262,75 +370,9 @@ pub(crate) struct Handshake {
     observed_sockaddr: Option<WireSocketAddr>,
 }
 
-/// The identity that a handshake initiation carries.
-#[derive(Debug, Clone, Copy)]
-pub struct PeerIdentity {
-    /// The session index of the initiator.
-    pub peer_index: u32,
-    /// The static public key of the initiator.
-    pub peer_static_public: [u8; KEY_LEN],
-}
-
-/// Reads the identity of the initiator out of a handshake initiation.
-///
-/// A peer that holds one private key and many remote identities uses this to
-/// find the peer that an initiation belongs to. The function proves that the
-/// initiation is addressed to `static_private`, because the static public key
-/// of the initiator only opens under a key that the private key derives. It
-/// does not prove that the initiation is fresh; only
-/// `Handshake::consume_initiation` checks the timestamp.
-pub fn peer_identity(
-    static_private: &StaticSecret,
-    packet: &HandshakeInit,
-) -> Result<PeerIdentity, Error> {
-    let static_public = PublicKey::from(static_private);
-
-    // BEGIN gotatun verbatim:
-    // https://github.com/mullvad/gotatun/blob/67de7d50fa9d6b83e64c6cee279b856f874c7f49/gotatun/src/noise/handshake.rs#L337-L374
-    let peer_index = packet.sender_idx.get();
-    // initiator.chaining_key = HASH(CONSTRUCTION)
-    let mut chaining_key = INITIAL_CHAIN_KEY;
-    // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-    let mut hash = INITIAL_CHAIN_HASH;
-    hash = b2s_hash(&hash, static_public.as_bytes());
-    // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-    let peer_ephemeral_public = PublicKey::from(packet.unencrypted_ephemeral);
-    // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-    hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
-    // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
-    // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(
-        &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
-        &[0x01],
-    );
-    // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
-    let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
-    // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(&temp, &[0x01]);
-    // key = HMAC(temp, initiator.chaining_key || 0x2)
-    let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
-
-    let mut peer_static_public = [0u8; KEY_LEN];
-    // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-    aead_open(
-        &mut peer_static_public,
-        &key,
-        0,
-        packet.encrypted_static.as_bytes(),
-        &hash,
-    )?;
-
-    Ok(PeerIdentity {
-        peer_index,
-        peer_static_public,
-    })
-    // END gotatun verbatim.
-}
-
 impl Handshake {
     pub(crate) fn new(
-        static_private: StaticSecret,
+        static_keypair: StaticKeypair,
         peer_static_public: PublicKey,
         preshared_key: Option<[u8; KEY_LEN]>,
         global_idx: u32,
@@ -339,7 +381,7 @@ impl Handshake {
         wall_clock: SystemTime,
     ) -> Self {
         Self {
-            params: NoiseParams::new(static_private, peer_static_public, preshared_key),
+            params: NoiseParams::new(static_keypair, peer_static_public, preshared_key),
             next_index: global_idx << 8,
             previous: HandshakeState::None,
             state: HandshakeState::None,
@@ -912,14 +954,14 @@ mod tests {
         let now = Instant::now();
         let wall = SystemTime::now();
 
-        let initiator_key = StaticSecret::random();
-        let responder_key = StaticSecret::random();
-        let initiator_public = PublicKey::from(&initiator_key);
-        let responder_public = PublicKey::from(&responder_key);
+        let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+        let responder_keypair = StaticKeypair::new(StaticSecret::random());
+        let initiator_public = *initiator_keypair.public();
+        let responder_public = *responder_keypair.public();
 
         (
             Handshake::new(
-                initiator_key,
+                initiator_keypair,
                 responder_public,
                 psk,
                 1,
@@ -928,7 +970,7 @@ mod tests {
                 wall,
             ),
             Handshake::new(
-                responder_key,
+                responder_keypair,
                 initiator_public,
                 psk,
                 2,
@@ -999,13 +1041,13 @@ mod tests {
     fn a_peer_that_holds_another_preshared_key_cannot_open_the_response() {
         let now = Instant::now();
         let wall = SystemTime::now();
-        let initiator_key = StaticSecret::random();
-        let responder_key = StaticSecret::random();
-        let initiator_public = PublicKey::from(&initiator_key);
-        let responder_public = PublicKey::from(&responder_key);
+        let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+        let responder_keypair = StaticKeypair::new(StaticSecret::random());
+        let initiator_public = *initiator_keypair.public();
+        let responder_public = *responder_keypair.public();
 
         let mut initiator = Handshake::new(
-            initiator_key,
+            initiator_keypair,
             responder_public,
             Some([1u8; KEY_LEN]),
             1,
@@ -1014,7 +1056,7 @@ mod tests {
             wall,
         );
         let mut responder = Handshake::new(
-            responder_key,
+            responder_keypair,
             initiator_public,
             Some([2u8; KEY_LEN]),
             2,
@@ -1284,13 +1326,13 @@ mod tests {
     fn peer_identity_reads_the_static_key_of_the_initiator() {
         let now = Instant::now();
         let wall = SystemTime::now();
-        let initiator_key = StaticSecret::random();
-        let responder_key = StaticSecret::random();
-        let initiator_public = PublicKey::from(&initiator_key);
+        let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+        let responder_keypair = StaticKeypair::new(StaticSecret::random());
+        let initiator_public = *initiator_keypair.public();
 
         let mut initiator = Handshake::new(
-            initiator_key,
-            PublicKey::from(&responder_key),
+            initiator_keypair,
+            *responder_keypair.public(),
             None,
             1,
             Some(sockaddr("192.0.2.2:2222")),
@@ -1307,7 +1349,7 @@ mod tests {
             panic!("expected a handshake initiation");
         };
 
-        let identity = peer_identity(&responder_key, init).expect("the identity opens");
+        let identity = peer_identity(&responder_keypair, init).expect("the identity opens");
         assert_eq!(&identity.peer_static_public, initiator_public.as_bytes());
         assert_eq!(identity.peer_index, init.sender_idx.get());
     }
@@ -1325,7 +1367,7 @@ mod tests {
         };
 
         assert!(matches!(
-            peer_identity(&StaticSecret::random(), init),
+            peer_identity(&StaticKeypair::new(StaticSecret::random()), init),
             Err(Error::InvalidAeadTag)
         ));
     }

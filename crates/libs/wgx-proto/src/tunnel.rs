@@ -32,14 +32,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 use zerocopy::IntoBytes;
 
 use crate::{
     error::Error,
-    handshake::Handshake,
+    handshake::{Handshake, StaticKeypair},
     session::Session,
-    timers::{TimerDecision, TimerName, Timers},
+    timers::{REKEY_TIMEOUT, TimerDecision, TimerName, Timers},
     wire::{DataHeader, HandshakeInit, Message, WireSocketAddr, parse},
 };
 
@@ -57,10 +57,14 @@ pub const PAYLOAD_OFFSET: usize = DataHeader::LEN;
 /// The number of bytes that a data message adds to the payload.
 pub const DATA_OVERHEAD: usize = crate::wire::Data::OVERHEAD;
 
+/// The maximum length of a payload, in bytes. The data message of a longer
+/// payload does not fit into the `u16` length of [`SendAction::Send`].
+pub const MAX_PAYLOAD_LEN: usize = u16::MAX as usize - DATA_OVERHEAD;
+
 /// The configuration of one tunnel.
 pub struct TunnelConfig {
-    /// The static private key of this peer.
-    pub static_private: StaticSecret,
+    /// The static key pair of this peer.
+    pub static_keypair: StaticKeypair,
     /// The static public key of the remote peer.
     pub peer_static_public: PublicKey,
     /// The optional pre-shared key that both peers hold.
@@ -103,21 +107,31 @@ pub enum RecvAction {
 }
 
 /// The action that [`TunnelState::send_to_net`] asks the caller to take.
+///
+/// After [`SendAction::Handshake`] and [`SendAction::Wait`], the buffer still
+/// holds the payload. The caller keeps the payload until the tunnel holds a
+/// session, or it drops the payload.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SendAction {
-    /// The first `len` bytes of the buffer hold a message for the peer.
+pub enum SendAction<'a> {
+    /// The first `len` bytes of the buffer hold the data message for the peer.
     Send {
         /// The length of the message, in bytes.
         len: u16,
     },
-    /// The tunnel holds no session and starts none by itself. The buffer
-    /// still holds the payload of the caller, which the caller keeps until a
-    /// session exists. The caller starts the handshake with
-    /// [`TunnelState::initiate_session`].
-    InitiateSession,
-    /// The tunnel holds no session, and a handshake is already in flight. The
-    /// buffer still holds the payload of the caller.
+    /// The tunnel holds no session, and it started a handshake.
+    Handshake {
+        /// The handshake initiation for the peer. The tunnel holds the bytes,
+        /// because the buffer holds the payload.
+        initiation: &'a [u8],
+    },
+    /// The tunnel holds no session, and it starts no handshake now: a
+    /// handshake is already in flight, or the tunnel answered an initiation of
+    /// the peer less than [`REKEY_TIMEOUT`] ago.
+    ///
+    /// [`TunnelState::update_timers`] starts a new handshake if the handshake
+    /// in flight gets no answer, or if the peer does not confirm the session of
+    /// its initiation.
     Wait,
 }
 
@@ -127,14 +141,12 @@ pub enum SendAction {
 pub enum TimerAction {
     /// The tunnel has nothing to do.
     Nothing,
-    /// The first `len` bytes of the buffer hold a message for the peer.
+    /// The first `len` bytes of the buffer hold a message for the peer: a
+    /// keepalive or a handshake initiation.
     Send {
         /// The length of the message, in bytes.
         len: u16,
     },
-    /// The tunnel has to start a handshake. The buffer is unchanged. The
-    /// caller starts the handshake with [`TunnelState::initiate_session`].
-    InitiateSession,
 }
 
 /// The state machine of one point-to-point tunnel.
@@ -153,6 +165,13 @@ pub enum TimerAction {
 ///
 /// # How to use
 ///
+/// The tunnel decides when it starts a handshake. The caller sends each
+/// message that a method returns, and it calls [`TunnelState::update_timers`]
+/// at the period that the method names.
+///
+/// If the caller does not send a message, the protocol recovers as from a loss
+/// in the network.
+///
 /// ```text
 /// let mut tunnel = TunnelState::new(config, Instant::now(), SystemTime::now());
 /// loop {
@@ -167,15 +186,17 @@ pub enum TimerAction {
 ///     payload = application.recv(&mut buffer[PAYLOAD_OFFSET..]) => {
 ///       match tunnel.send_to_net(Instant::now(), &mut buffer, payload.len())? {
 ///         SendAction::Send { len } => socket.send(&buffer[..len]),
-///         SendAction::InitiateSession => {
-///           queue(payload);
-///           socket.send(tunnel.initiate_session(Instant::now())?)
+///         SendAction::Handshake { initiation } => {
+///           socket.send(initiation);
+///           queue(payload)
 ///         }
 ///         SendAction::Wait => queue(payload),
 ///       }
 ///     }
 ///     _ = tick(250ms) => {
-///       match tunnel.update_timers(Instant::now(), &mut buffer)? { /* as above */ }
+///       if let TimerAction::Send { len } = tunnel.update_timers(Instant::now(), &mut buffer)? {
+///         socket.send(&buffer[..len])
+///       }
 ///     }
 ///   }
 /// }
@@ -184,12 +205,16 @@ pub struct TunnelState {
     handshake: Handshake,
     /// The sessions, indexed by the session index modulo [`N_SESSIONS`].
     sessions: [Option<Session>; N_SESSIONS],
-    /// The index of the session that the tunnel sends on.
-    current: usize,
+    /// The index of the session that the tunnel sends on, if it has one.
+    current: Option<usize>,
+    /// The time at which the tunnel last answered an initiation of the peer.
+    time_response_sent: Option<Instant>,
+    /// True if [`TunnelState::send_to_net`] found no session for a payload,
+    /// and the tunnel has held no session since.
+    payload_waits: bool,
     timers: Timers,
-    /// The last initiation that [`TunnelState::initiate_session`] wrote. The
-    /// tunnel owns it, because the buffer of the caller still holds the
-    /// payload that waits for a session.
+    /// The last initiation that the tunnel wrote. [`SendAction::Handshake`]
+    /// borrows it, because the buffer of the caller still holds the payload.
     initiation: HandshakeInit,
 }
 
@@ -203,7 +228,7 @@ impl TunnelState {
     pub fn new(config: TunnelConfig, now: Instant, wall_clock: SystemTime) -> Self {
         Self {
             handshake: Handshake::new(
-                config.static_private,
+                config.static_keypair,
                 config.peer_static_public,
                 config.preshared_key,
                 config.index,
@@ -212,7 +237,9 @@ impl TunnelState {
                 wall_clock,
             ),
             sessions: Default::default(),
-            current: 0,
+            current: None,
+            time_response_sent: None,
+            payload_waits: false,
             timers: Timers::new(config.persistent_keepalive, now),
             initiation: HandshakeInit::new(),
         }
@@ -268,8 +295,7 @@ impl TunnelState {
     /// Returns the age of the current session, if the tunnel holds one.
     #[must_use]
     pub fn time_since_last_handshake(&self, now: Instant) -> Option<Duration> {
-        self.sessions[self.current % N_SESSIONS]
-            .as_ref()
+        self.current_session()
             .map(|_| self.timers.time_since_last_handshake(now))
     }
 
@@ -326,6 +352,7 @@ impl TunnelState {
         self.timers.tick(TimerName::TimeLastPacketSent, now);
         // This peer responded, so it is not the initiator of the session.
         self.timers.tick_session_established(false, index, now);
+        self.time_response_sent = Some(now);
 
         Ok(RecvAction::Send { len: len as u16 })
     }
@@ -360,20 +387,34 @@ impl TunnelState {
     ///
     /// `buffer` must hold `PAYLOAD_OFFSET + payload_len + 16` bytes. The
     /// method leaves the buffer unchanged if the tunnel holds no session.
+    ///
+    /// A session that the tunnel made as the responder carries data only
+    /// after the first message of the initiator on it. Until then, the method
+    /// returns [`SendAction::Handshake`] or [`SendAction::Wait`].
+    ///
+    /// Returns [`Error::IncorrectPacketLength`] if `payload_len` is greater
+    /// than [`MAX_PAYLOAD_LEN`], also if the tunnel holds no session, so that
+    /// the caller keeps no payload that the tunnel cannot send. Returns
+    /// [`Error::ConnectionExpired`] if the tunnel expired.
     pub fn send_to_net(
         &mut self,
         now: Instant,
         buffer: &mut [u8],
         payload_len: u16,
-    ) -> Result<SendAction, Error> {
-        let Some(session) = self.sessions[self.current % N_SESSIONS].as_mut() else {
-            // A handshake changes the state of the tunnel, so the caller asks
-            // for it in a call of its own.
-            return Ok(if self.handshake.is_in_progress() {
-                SendAction::Wait
-            } else {
-                SendAction::InitiateSession
-            });
+    ) -> Result<SendAction<'_>, Error> {
+        if usize::from(payload_len) > MAX_PAYLOAD_LEN {
+            return Err(Error::IncorrectPacketLength);
+        }
+
+        let Some(session) = self.current_session_mut() else {
+            // The payload waits for a session. If the tunnel may not start the
+            // handshake now, `update_timers` starts it later.
+            self.payload_waits = true;
+            if !self.may_initiate(now) {
+                return Ok(SendAction::Wait);
+            }
+            let initiation = self.initiate_session(now)?;
+            return Ok(SendAction::Handshake { initiation });
         };
 
         let len = session.encrypt(buffer, usize::from(payload_len))?;
@@ -383,15 +424,23 @@ impl TunnelState {
             self.timers.tick(TimerName::TimeLastDataPacketSent, now);
         }
 
-        Ok(SendAction::Send { len: len as u16 })
+        Ok(SendAction::Send {
+            len: u16::try_from(len).map_err(|_| Error::IncorrectPacketLength)?,
+        })
     }
 
     /// Drives the timers of the tunnel.
     ///
     /// The caller must call this at a period that is shorter than
-    /// [`REKEY_TIMEOUT`](crate::timers::REKEY_TIMEOUT). The method writes a
-    /// keepalive into `buffer` when it returns [`TimerAction::Send`].
+    /// [`REKEY_TIMEOUT`]. The method writes a keepalive or a handshake
+    /// initiation into `buffer` when it returns [`TimerAction::Send`].
+    ///
+    /// Returns [`Error::BufferTooSmall`] if `buffer` is shorter than a
+    /// handshake initiation ([`HandshakeInit::LEN`]).
     pub fn update_timers(&mut self, now: Instant, buffer: &mut [u8]) -> Result<TimerAction, Error> {
+        if buffer.len() < HandshakeInit::LEN {
+            return Err(Error::BufferTooSmall);
+        }
         if self.handshake.is_expired() {
             return Err(Error::ConnectionExpired);
         }
@@ -419,32 +468,56 @@ impl TunnelState {
             return Err(Error::ConnectionExpired);
         }
 
-        match self.timers.decide(now, self.handshake.time_init_sent()) {
-            TimerDecision::Nothing => Ok(TimerAction::Nothing),
-            TimerDecision::Handshake => Ok(TimerAction::InitiateSession),
+        // A waiting payload starts a handshake as soon as the tunnel may start
+        // one. The timers know nothing of payloads.
+        let decision = if self.payload_waits && self.may_initiate(now) {
+            TimerDecision::Handshake
+        } else {
+            self.timers.decide(now, self.handshake.time_init_sent())
+        };
+
+        let action = match decision {
+            TimerDecision::Nothing => TimerAction::Nothing,
+            TimerDecision::Handshake => write_initiation(self, now, buffer)?,
             TimerDecision::Keepalive => {
-                let Some(session) = self.sessions[self.current % N_SESSIONS].as_mut() else {
+                let may_initiate = self.may_initiate(now);
+                match self.current_session_mut() {
+                    Some(session) => {
+                        let len = session.encrypt(buffer, 0)?;
+                        self.timers.tick(TimerName::TimeLastPacketSent, now);
+                        TimerAction::Send { len: len as u16 }
+                    }
                     // A peer behind a NAT needs the keepalive to keep the
                     // mapping, so it starts a handshake for a new session.
-                    return Ok(TimerAction::InitiateSession);
-                };
-                let len = session.encrypt(buffer, 0)?;
-                self.timers.tick(TimerName::TimeLastPacketSent, now);
-                Ok(TimerAction::Send { len: len as u16 })
+                    None if may_initiate => write_initiation(self, now, buffer)?,
+                    None => TimerAction::Nothing,
+                }
             }
+        };
+        return Ok(action);
+
+        /// Starts a handshake, and writes the initiation into `buffer`.
+        fn write_initiation(
+            tunnel: &mut TunnelState,
+            now: Instant,
+            buffer: &mut [u8],
+        ) -> Result<TimerAction, Error> {
+            let initiation = tunnel.initiate_session(now)?;
+            buffer[..initiation.len()].copy_from_slice(initiation);
+            Ok(TimerAction::Send {
+                len: initiation.len() as u16,
+            })
         }
     }
 
     /// Starts a handshake, and returns the initiation to send.
     ///
-    /// [`SendAction::InitiateSession`] and [`TimerAction::InitiateSession`]
-    /// ask for this call. It writes the initiation into the tunnel, and the
-    /// returned slice borrows it, so the bytes belong to this call and to no
-    /// other.
+    /// The returned slice borrows the tunnel, so the bytes belong to this call
+    /// and to no other.
     ///
     /// The call always starts a handshake, even while one is in flight, which
     /// is what a timeout of an initiation needs.
-    pub fn initiate_session(&mut self, now: Instant) -> Result<&[u8], Error> {
+    pub(crate) fn initiate_session(&mut self, now: Instant) -> Result<&[u8], Error> {
         if self.handshake.is_expired() {
             return Err(Error::ConnectionExpired);
         }
@@ -462,24 +535,66 @@ impl TunnelState {
         Ok(self.initiation.as_bytes())
     }
 
-    /// Discards every key of the tunnel.
+    /// Discards every key of the tunnel, and forgets the waiting payload.
     fn expire(&mut self) {
+        self.payload_waits = false;
         self.handshake.set_expired();
         for session in &mut self.sessions {
             *session = None;
         }
     }
 
+    /// Returns true if the tunnel may start a handshake for a payload or a
+    /// keepalive.
+    ///
+    /// The tunnel waits while a handshake is in flight. It also waits for
+    /// [`REKEY_TIMEOUT`] after it answered an initiation of the peer: the
+    /// first message of the peer then confirms the new session, and a new
+    /// initiation would replace the initiation of this tunnel that the peer
+    /// can still answer. Two peers whose initiations cross would otherwise
+    /// start new handshakes without end.
+    fn may_initiate(&self, now: Instant) -> bool {
+        !self.handshake.is_in_progress()
+            && self
+                .time_response_sent
+                .is_none_or(|sent| now.saturating_duration_since(sent) >= REKEY_TIMEOUT)
+    }
+
+    /// Returns the session that the tunnel sends on.
+    ///
+    /// The slot of the current index can hold the session of another index.
+    /// That session is not current.
+    fn current_session(&self) -> Option<&Session> {
+        let current = self.current?;
+        self.sessions[current % N_SESSIONS]
+            .as_ref()
+            .filter(|session| session.local_index() == current)
+    }
+
+    fn current_session_mut(&mut self) -> Option<&mut Session> {
+        let current = self.current?;
+        self.sessions[current % N_SESSIONS]
+            .as_mut()
+            .filter(|session| session.local_index() == current)
+    }
+
     /// Moves the tunnel onto a newer session, if `new_idx` names one.
     fn set_current_session(&mut self, new_idx: usize) {
-        let cur_idx = self.current;
+        // After this call the tunnel holds a session, so a waiting payload
+        // needs no handshake.
+        self.payload_waits = false;
+
+        let Some(cur_idx) = self.current else {
+            self.current = Some(new_idx);
+            return;
+        };
         if cur_idx == new_idx {
             return;
         }
-        if self.sessions[cur_idx % N_SESSIONS].is_none()
+        if self.current_session().is_none()
             || self.timers.session_time(new_idx) >= self.timers.session_time(cur_idx)
         {
-            self.current = new_idx;
+            self.current = Some(new_idx);
         }
     }
 }

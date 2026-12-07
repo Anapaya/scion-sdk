@@ -467,7 +467,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        RecvAction, SendAction, TunnelConfig, TunnelState,
+        RecvAction, SendAction, StaticKeypair, TunnelConfig, TunnelState,
         wire::{HandshakeInit, HandshakeResp, MessageType},
     };
 
@@ -489,7 +489,7 @@ mod tests {
         let responder_key = StaticSecret::random();
         let tunnel = TunnelState::new(
             TunnelConfig {
-                static_private: initiator_key,
+                static_keypair: StaticKeypair::new(initiator_key),
                 peer_static_public: PublicKey::from(&responder_key),
                 preshared_key: None,
                 peer_sockaddr: None,
@@ -504,11 +504,11 @@ mod tests {
 
     fn initiation(tunnel: &mut TunnelState, now: Instant) -> Vec<u8> {
         let mut buffer = [0u8; 64];
-        assert_eq!(
-            tunnel.send_to_net(now, &mut buffer, 0).unwrap(),
-            SendAction::InitiateSession
-        );
-        tunnel.initiate_session(now).unwrap().to_vec()
+        let SendAction::Handshake { initiation } = tunnel.send_to_net(now, &mut buffer, 0).unwrap()
+        else {
+            panic!("expected a handshake initiation");
+        };
+        initiation.to_vec()
     }
 
     /// Returns an initiator that started a handshake, and a rate limiter with
@@ -528,13 +528,13 @@ mod tests {
         now: Instant,
         initiator_sockaddr: Option<SocketAddr>,
     ) -> (Vec<u8>, TunnelState, PublicKey) {
-        let initiator_key = StaticSecret::random();
-        let responder_key = StaticSecret::random();
-        let initiator_public = PublicKey::from(&initiator_key);
-        let responder_public = PublicKey::from(&responder_key);
+        let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+        let responder_keypair = StaticKeypair::new(StaticSecret::random());
+        let initiator_public = *initiator_keypair.public();
+        let responder_public = *responder_keypair.public();
         let mut initiator = TunnelState::new(
             TunnelConfig {
-                static_private: initiator_key,
+                static_keypair: initiator_keypair,
                 peer_static_public: responder_public,
                 preshared_key: None,
                 peer_sockaddr: None,
@@ -546,7 +546,7 @@ mod tests {
         );
         let mut responder = TunnelState::new(
             TunnelConfig {
-                static_private: responder_key,
+                static_keypair: responder_keypair,
                 peer_static_public: initiator_public,
                 preshared_key: None,
                 peer_sockaddr: initiator_sockaddr,

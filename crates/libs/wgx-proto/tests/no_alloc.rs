@@ -14,9 +14,9 @@
 
 //! Tests that a tunnel and `RateLimiter::verify` reach the heap nowhere.
 //!
-//! The crate promises that it allocates no buffer: the caller owns every
-//! buffer, and the crate works in it. A global allocator that counts holds
-//! that promise to account.
+//! A `TunnelState` and `RateLimiter::verify` allocate no buffer: the caller
+//! owns every buffer, and they work in it. A global allocator that counts
+//! holds that promise to account.
 //!
 //! The file holds one test, so no other test can add to the count. The test
 //! itself allocates nowhere either: it moves bytes between fixed arrays.
@@ -30,12 +30,12 @@ use std::{
 
 use wgx_proto::{
     PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
-    handshake::peer_identity,
+    handshake::{StaticKeypair, peer_identity},
     rate_limiter::{RateLimiter, SOURCE_LIMIT, Verdict},
-    timers::{KEEPALIVE_TIMEOUT, REKEY_AFTER_TIME},
+    timers::{KEEPALIVE_TIMEOUT, REKEY_AFTER_TIME, REKEY_TIMEOUT},
     wire::{Message, parse},
 };
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::StaticSecret;
 
 /// The number of allocations since the start of the test binary.
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -90,18 +90,18 @@ fn deliver(peer: &mut TunnelState, now: Instant, buffer: &mut [u8], len: usize) 
 fn a_tunnel_reaches_the_heap_nowhere() {
     let now = Instant::now();
     let wall_clock = SystemTime::now();
-    let initiator_key = StaticSecret::random();
-    let responder_key = StaticSecret::random();
-    let initiator_public = PublicKey::from(&initiator_key);
-    let responder_public = PublicKey::from(&responder_key);
-    let responder_identity = responder_key.clone();
+    let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+    let responder_keypair = StaticKeypair::new(StaticSecret::random());
+    let initiator_public = *initiator_keypair.public();
+    let responder_public = *responder_keypair.public();
+    let responder_identity = responder_keypair.clone();
     let mut rate_limiter =
         RateLimiter::new(&responder_public, 100, now).expect("the limit is valid");
 
     let before_build = count();
     let mut initiator = TunnelState::new(
         TunnelConfig {
-            static_private: initiator_key,
+            static_keypair: initiator_keypair,
             peer_static_public: responder_public,
             preshared_key: None,
             peer_sockaddr: None,
@@ -113,7 +113,7 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     );
     let mut responder = TunnelState::new(
         TunnelConfig {
-            static_private: responder_key,
+            static_keypair: responder_keypair,
             peer_static_public: initiator_public,
             preshared_key: None,
             peer_sockaddr: None,
@@ -130,20 +130,15 @@ fn a_tunnel_reaches_the_heap_nowhere() {
     // Everything from here on is what a tunnel does for as long as it lives.
     let before = count();
 
-    // The payload of the caller asks the caller to start a handshake.
-    let SendAction::InitiateSession = initiator
+    // The payload of the caller starts a handshake.
+    let SendAction::Handshake { initiation } = initiator
         .send_to_net(now, &mut buffer, 0)
         .expect("the send succeeds")
     else {
-        panic!("expected a request for a handshake");
+        panic!("expected a handshake initiation");
     };
-    let init = initiator
-        .initiate_session(now)
-        .expect("the initiation succeeds");
-    let mut init_bytes = [0u8; 148];
-    let len = init.len();
-    init_bytes[..len].copy_from_slice(init);
-    buffer[..len].copy_from_slice(&init_bytes[..len]);
+    let len = initiation.len();
+    buffer[..len].copy_from_slice(initiation);
 
     // A responder that serves many peers checks the initiation and reads the
     // identity of the initiator before it picks a tunnel.
@@ -224,20 +219,15 @@ fn a_tunnel_reaches_the_heap_nowhere() {
         &payload[..]
     );
 
-    // The timers ask for the next handshake.
-    let TimerAction::InitiateSession = initiator
-        .update_timers(now + REKEY_AFTER_TIME, &mut buffer)
+    // The timers start the next handshake.
+    let rekey = now + REKEY_AFTER_TIME;
+    let TimerAction::Send { len } = initiator
+        .update_timers(rekey, &mut buffer)
         .expect("the timers run")
     else {
-        panic!("expected a request for a handshake");
+        panic!("expected a handshake initiation");
     };
-    let rekey = now + REKEY_AFTER_TIME;
-    let init = initiator
-        .initiate_session(rekey)
-        .expect("the initiation succeeds");
-    let len = init.len();
-    init_bytes[..len].copy_from_slice(init);
-    buffer[..len].copy_from_slice(&init_bytes[..len]);
+    let len = usize::from(len);
 
     // Copies of the initiation bring its source to the source limit, so the
     // responder answers the next copy with a cookie reply. The first copy also
@@ -256,18 +246,20 @@ fn a_tunnel_reaches_the_heap_nowhere() {
         panic!("expected the initiator to consume the cookie reply");
     };
 
-    // The next initiation carries the cookie and passes.
-    let init = initiator
-        .initiate_session(rekey)
-        .expect("the initiation succeeds");
-    let len = init.len();
-    init_bytes[..len].copy_from_slice(init);
-    buffer[..len].copy_from_slice(&init_bytes[..len]);
+    // The repeated initiation carries the cookie and passes.
+    let retry = rekey + REKEY_TIMEOUT;
+    let TimerAction::Send { len } = initiator
+        .update_timers(retry, &mut buffer)
+        .expect("the timers run")
+    else {
+        panic!("expected a handshake initiation");
+    };
+    let len = usize::from(len);
     assert_eq!(
-        rate_limiter.verify(rekey, SRC, &mut buffer[..len]),
+        rate_limiter.verify(retry, SRC, &mut buffer[..len]),
         Ok(Verdict::Accept)
     );
-    let RecvAction::Send { .. } = deliver(&mut responder, rekey, &mut buffer, len) else {
+    let RecvAction::Send { .. } = deliver(&mut responder, retry, &mut buffer, len) else {
         panic!("expected a handshake response");
     };
 

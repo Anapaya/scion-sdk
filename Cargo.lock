@@ -7513,6 +7513,7 @@ dependencies = [
  "gotatun",
  "hmac",
  "ring",
+ "scion-sdk-buffer-pool",
  "thiserror 2.0.20",
  "x25519-dalek",
  "zerocopy",

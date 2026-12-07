@@ -80,6 +80,11 @@ pub enum Error {
     #[error("connection expired")]
     ConnectionExpired,
 
+    /// The tunnel holds no session, and it cannot keep the payload: it keeps
+    /// its maximum number of payloads, or its budget has no room.
+    #[error("the tunnel cannot keep the payload")]
+    QueueFull,
+
     /// The buffer does not hold a message of the protocol.
     #[error("malformed message: {0}")]
     Parse(#[from] ParseError),

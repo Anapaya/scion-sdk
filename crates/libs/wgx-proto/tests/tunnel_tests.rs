@@ -20,8 +20,10 @@ use std::{
 };
 
 use wgx_proto::{
-    Error, PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
+    DATA_OVERHEAD, Error, MAX_PAYLOAD_LEN, PAYLOAD_OFFSET, RecvAction, SendAction, StaticKeypair,
+    TimerAction, TunnelConfig, TunnelState,
     timers::{KEEPALIVE_TIMEOUT, REJECT_AFTER_TIME, REKEY_AFTER_TIME, REKEY_TIMEOUT},
+    wire::HandshakeInit,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -61,16 +63,16 @@ impl Pair {
         initiator_peer: Option<SocketAddr>,
         responder_peer: Option<SocketAddr>,
     ) -> Self {
-        let initiator_key = StaticSecret::random();
-        let responder_key = StaticSecret::random();
-        let initiator_public = PublicKey::from(&initiator_key);
-        let responder_public = PublicKey::from(&responder_key);
+        let initiator_keypair = StaticKeypair::new(StaticSecret::random());
+        let responder_keypair = StaticKeypair::new(StaticSecret::random());
+        let initiator_public = *initiator_keypair.public();
+        let responder_public = *responder_keypair.public();
         let wall_clock = SystemTime::now();
 
         Self {
             initiator: TunnelState::new(
                 TunnelConfig {
-                    static_private: initiator_key,
+                    static_keypair: initiator_keypair,
                     peer_static_public: responder_public,
                     preshared_key: None,
                     peer_sockaddr: initiator_peer,
@@ -82,7 +84,7 @@ impl Pair {
             ),
             responder: TunnelState::new(
                 TunnelConfig {
-                    static_private: responder_key,
+                    static_keypair: responder_keypair,
                     peer_static_public: initiator_public,
                     preshared_key: None,
                     peer_sockaddr: responder_peer,
@@ -102,18 +104,35 @@ impl Pair {
         self.complete_handshake(now, &init);
     }
 
-    /// Asks the initiator for a handshake initiation.
+    /// Sends a payload from the initiator, which starts a handshake, and
+    /// returns the initiation.
     fn start_handshake(&mut self, now: Instant) -> Vec<u8> {
-        assert_eq!(
-            self.initiator
-                .send_to_net(now, &mut self.buffer, 0)
-                .expect("the send succeeds"),
-            SendAction::InitiateSession
-        );
-        self.initiator
-            .initiate_session(now)
-            .expect("the initiation succeeds")
-            .to_vec()
+        let SendAction::Handshake { initiation } = self
+            .initiator
+            .send_to_net(now, &mut self.buffer, 0)
+            .expect("the send succeeds")
+        else {
+            panic!("expected a handshake initiation");
+        };
+        initiation.to_vec()
+    }
+
+    /// Runs the timers of one end, and returns the handshake initiation that
+    /// they write.
+    fn timer_initiation(&mut self, now: Instant, of_initiator: bool) -> Vec<u8> {
+        let tunnel = if of_initiator {
+            &mut self.initiator
+        } else {
+            &mut self.responder
+        };
+        let TimerAction::Send { len } = tunnel
+            .update_timers(now, &mut self.buffer)
+            .expect("the timers run")
+        else {
+            panic!("expected a handshake initiation");
+        };
+        assert_eq!(usize::from(len), HandshakeInit::LEN);
+        self.buffer[..usize::from(len)].to_vec()
     }
 
     /// Carries an initiation and its answers between the two ends.
@@ -235,17 +254,7 @@ fn a_peer_under_load_can_still_complete_a_handshake() {
     // The retransmission carries a mac2 that the cookie keys, which the loaded
     // peer accepts.
     let later = now + REKEY_TIMEOUT;
-    assert_eq!(
-        pair.initiator
-            .update_timers(later, &mut pair.buffer)
-            .expect("the timers run"),
-        TimerAction::InitiateSession
-    );
-    let retry = pair
-        .initiator
-        .initiate_session(later)
-        .expect("the initiation succeeds")
-        .to_vec();
+    let retry = pair.timer_initiation(later, true);
     assert_ne!(&retry[retry.len() - 16..], &[0u8; 16]);
 
     // The handshake completes, which proves that the cookie did not disturb
@@ -357,17 +366,7 @@ fn a_responder_takes_an_address_after_it_is_built() {
     // The initiator still has that initiation in flight, so the next one
     // comes from the retransmission timer.
     let later = now + REKEY_TIMEOUT;
-    assert_eq!(
-        pair.initiator
-            .update_timers(later, &mut pair.buffer)
-            .expect("the timers run"),
-        TimerAction::InitiateSession
-    );
-    let init = pair
-        .initiator
-        .initiate_session(later)
-        .expect("the initiation succeeds")
-        .to_vec();
+    let init = pair.timer_initiation(later, true);
     assert_eq!(respond_to(&mut pair, later, &init), 112);
 }
 
@@ -418,20 +417,190 @@ fn the_second_send_waits_while_the_handshake_is_in_flight() {
     let now = Instant::now();
     let mut pair = Pair::new(now, None);
 
-    assert_eq!(
-        pair.initiator.send_to_net(now, &mut pair.buffer, 0),
-        Ok(SendAction::InitiateSession)
-    );
-    pair.initiator
-        .initiate_session(now)
-        .expect("the initiation succeeds");
+    pair.start_handshake(now);
 
-    // With that initiation in flight, the tunnel asks the caller to wait
-    // rather than to start a second one.
+    // With that initiation in flight, the tunnel waits rather than start a
+    // second one.
     assert_eq!(
         pair.initiator.send_to_net(now, &mut pair.buffer, 0),
         Ok(SendAction::Wait)
     );
+}
+
+#[test]
+fn a_responder_waits_for_the_initiator_before_it_starts_a_handshake() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    let init = pair.start_handshake(now);
+    pair.buffer[..init.len()].copy_from_slice(&init);
+    let RecvAction::Send { .. } = pair
+        .responder
+        .recv_from_net(now, &mut pair.buffer[..init.len()])
+        .expect("the responder answers the initiation")
+    else {
+        panic!("expected a handshake response");
+    };
+
+    assert_eq!(
+        pair.responder.send_to_net(now, &mut pair.buffer, 0),
+        Ok(SendAction::Wait)
+    );
+    assert!(matches!(
+        pair.responder
+            .send_to_net(now + REKEY_TIMEOUT, &mut pair.buffer, 0),
+        Ok(SendAction::Handshake { .. })
+    ));
+}
+
+#[test]
+fn update_timers_starts_a_handshake_for_a_payload_that_waits_after_an_answer() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    let init = pair.start_handshake(now);
+    respond_to(&mut pair, now, &init);
+
+    // The initiator never confirms the session.
+    let mut payload = [0u8; DATA_OVERHEAD];
+    assert_eq!(
+        pair.responder.send_to_net(now, &mut payload, 0),
+        Ok(SendAction::Wait)
+    );
+
+    assert_eq!(
+        pair.responder.update_timers(
+            now + REKEY_TIMEOUT - Duration::from_secs(1),
+            &mut pair.buffer
+        ),
+        Ok(TimerAction::Nothing)
+    );
+    pair.timer_initiation(now + REKEY_TIMEOUT, false);
+}
+
+#[test]
+fn a_responder_without_a_waiting_payload_starts_no_handshake() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    let init = pair.start_handshake(now);
+    respond_to(&mut pair, now, &init);
+
+    assert_eq!(
+        pair.responder
+            .update_timers(now + REKEY_TIMEOUT, &mut pair.buffer),
+        Ok(TimerAction::Nothing)
+    );
+}
+
+#[test]
+fn a_confirmed_session_ends_the_wait_of_a_payload() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    let init = pair.start_handshake(now);
+    let response_len = respond_to(&mut pair, now, &init);
+    let mut payload = [0u8; DATA_OVERHEAD];
+    assert_eq!(
+        pair.responder.send_to_net(now, &mut payload, 0),
+        Ok(SendAction::Wait)
+    );
+
+    // The keepalive of the initiator confirms the session.
+    let RecvAction::Send { len } = pair
+        .initiator
+        .recv_from_net(now, &mut pair.buffer[..response_len])
+        .expect("the initiator takes the response")
+    else {
+        panic!("expected a keepalive");
+    };
+    let RecvAction::Data { len: 0, .. } = pair
+        .responder
+        .recv_from_net(now, &mut pair.buffer[..usize::from(len)])
+        .expect("the responder takes the keepalive")
+    else {
+        panic!("expected an empty payload");
+    };
+
+    // The payload could go out on the confirmed session, so the expiry of
+    // that session starts no handshake for it.
+    assert_eq!(
+        pair.responder.update_timers(
+            now + REJECT_AFTER_TIME + Duration::from_secs(1),
+            &mut pair.buffer
+        ),
+        Ok(TimerAction::Nothing)
+    );
+}
+
+/// The initiation of the responder crosses the initiation of the initiator,
+/// and every answer is lost. The payload of the initiator still gets a
+/// handshake when the wait after its answer ends.
+#[test]
+fn a_waiting_payload_gets_a_handshake_after_crossing_initiations() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    pair.start_handshake(now);
+
+    // The initiator answers the initiation of the responder, which replaces
+    // the initiation of the initiator.
+    let mut payload = [0u8; DATA_OVERHEAD];
+    let SendAction::Handshake { initiation } = pair
+        .responder
+        .send_to_net(now, &mut payload, 0)
+        .expect("the send succeeds")
+    else {
+        panic!("expected a handshake initiation");
+    };
+    pair.buffer[..initiation.len()].copy_from_slice(initiation);
+    let RecvAction::Send { .. } = pair
+        .initiator
+        .recv_from_net(now, &mut pair.buffer[..HandshakeInit::LEN])
+        .expect("the initiator answers the initiation")
+    else {
+        panic!("expected a handshake response");
+    };
+
+    assert_eq!(
+        pair.initiator.update_timers(
+            now + REKEY_TIMEOUT - Duration::from_secs(1),
+            &mut pair.buffer
+        ),
+        Ok(TimerAction::Nothing)
+    );
+    pair.timer_initiation(now + REKEY_TIMEOUT, true);
+}
+
+#[test]
+fn update_timers_needs_room_for_a_handshake_initiation() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+
+    let mut buffer = [0u8; HandshakeInit::LEN - 1];
+    assert_eq!(
+        pair.initiator.update_timers(now, &mut buffer),
+        Err(Error::BufferTooSmall)
+    );
+}
+
+#[test]
+fn an_unconfirmed_responder_session_carries_no_data() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+
+    // After eight answers, the last session of the responder sits in the slot
+    // of index 0. The initiator never gets a response, so it repeats its
+    // initiation.
+    let init = pair.start_handshake(now);
+    respond_to(&mut pair, now, &init);
+    let mut at = now;
+    for _ in 1..8 {
+        at += REKEY_TIMEOUT;
+        let init = pair.timer_initiation(at, true);
+        respond_to(&mut pair, at, &init);
+    }
+
+    let later = at + REKEY_TIMEOUT;
+    assert!(matches!(
+        pair.responder.send_to_net(later, &mut pair.buffer, 0),
+        Ok(SendAction::Handshake { .. })
+    ));
 }
 
 #[test]
@@ -448,11 +617,7 @@ fn an_unanswered_initiation_repeats_after_the_rekey_timeout() {
         ),
         Ok(TimerAction::Nothing)
     );
-    assert_eq!(
-        pair.initiator
-            .update_timers(now + REKEY_TIMEOUT, &mut pair.buffer),
-        Ok(TimerAction::InitiateSession)
-    );
+    pair.timer_initiation(now + REKEY_TIMEOUT, true);
 }
 
 #[test]
@@ -488,10 +653,7 @@ fn the_initiator_starts_a_new_handshake_after_the_rekey_time() {
         pair.responder.update_timers(later, &mut pair.buffer),
         Ok(TimerAction::Nothing)
     );
-    assert_eq!(
-        pair.initiator.update_timers(later, &mut pair.buffer),
-        Ok(TimerAction::InitiateSession)
-    );
+    pair.timer_initiation(later, true);
 }
 
 #[test]
@@ -546,10 +708,7 @@ fn a_persistent_keepalive_without_a_session_starts_a_handshake() {
 
     // The session expires, and the next persistent keepalive needs a new one.
     let later = now + REJECT_AFTER_TIME + Duration::from_secs(1);
-    assert!(matches!(
-        pair.initiator.update_timers(later, &mut pair.buffer),
-        Ok(TimerAction::InitiateSession)
-    ));
+    pair.timer_initiation(later, true);
 }
 
 #[test]
@@ -564,10 +723,10 @@ fn a_session_stops_to_carry_data_after_the_reject_time() {
         .expect("the timers run");
 
     // The session is gone, so the next payload starts a handshake instead.
-    assert_eq!(
+    assert!(matches!(
         pair.responder.send_to_net(later, &mut pair.buffer, 4),
-        Ok(SendAction::InitiateSession)
-    );
+        Ok(SendAction::Handshake { .. })
+    ));
 }
 
 #[test]
@@ -650,6 +809,53 @@ fn a_data_message_of_an_unknown_session_is_rejected() {
 }
 
 #[test]
+fn the_longest_payload_gives_a_data_message_of_the_full_length() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    pair.handshake(now);
+
+    let mut buffer = vec![0u8; MAX_PAYLOAD_LEN + DATA_OVERHEAD];
+    let payload_len = u16::try_from(MAX_PAYLOAD_LEN).expect("the payload length fits");
+    assert_eq!(
+        pair.initiator
+            .send_to_net(now, &mut buffer, payload_len)
+            .expect("the session carries the payload"),
+        SendAction::Send { len: u16::MAX }
+    );
+    let RecvAction::Data { len, .. } = pair
+        .responder
+        .recv_from_net(now, &mut buffer)
+        .expect("the message opens")
+    else {
+        panic!("expected a payload");
+    };
+    assert_eq!(len, payload_len);
+}
+
+#[test]
+fn a_payload_that_is_too_long_is_rejected() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    let mut buffer = vec![0u8; usize::from(u16::MAX) + DATA_OVERHEAD];
+    let payload_len = u16::try_from(MAX_PAYLOAD_LEN + 1).expect("the payload length fits");
+
+    assert_eq!(
+        pair.initiator.send_to_net(now, &mut buffer, payload_len),
+        Err(Error::IncorrectPacketLength)
+    );
+
+    pair.handshake(now);
+    assert_eq!(
+        pair.initiator.send_to_net(now, &mut buffer, payload_len),
+        Err(Error::IncorrectPacketLength)
+    );
+    assert_eq!(
+        pair.initiator.send_to_net(now, &mut buffer, u16::MAX),
+        Err(Error::IncorrectPacketLength)
+    );
+}
+
+#[test]
 fn a_handshake_of_an_unknown_peer_is_rejected() {
     let now = Instant::now();
     let mut pair = Pair::new(now, None);
@@ -677,17 +883,7 @@ fn a_rekey_replaces_the_session_and_keeps_the_tunnel_running() {
     // The second handshake runs on the same pair of tunnels. The initiator
     // starts it from the timer, because it still holds a session.
     let later = now + REKEY_AFTER_TIME + Duration::from_secs(1);
-    assert_eq!(
-        pair.initiator
-            .update_timers(later, &mut pair.buffer)
-            .expect("the timers run"),
-        TimerAction::InitiateSession
-    );
-    let init = pair
-        .initiator
-        .initiate_session(later)
-        .expect("the initiation succeeds")
-        .to_vec();
+    let init = pair.timer_initiation(later, true);
     pair.complete_handshake(later, &init);
 
     assert_eq!(pair.send(later, true, b"after"), b"after");

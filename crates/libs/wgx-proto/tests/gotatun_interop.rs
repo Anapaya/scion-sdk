@@ -37,7 +37,7 @@ use gotatun::{
     packet::Packet,
 };
 use wgx_proto::{
-    PAYLOAD_OFFSET, RecvAction, SendAction, TimerAction, TunnelConfig, TunnelState,
+    PAYLOAD_OFFSET, RecvAction, SendAction, StaticKeypair, TimerAction, TunnelConfig, TunnelState,
     rate_limiter::{RateLimiter as SansioRateLimiter, SOURCE_LIMIT, Verdict},
     timers::KEEPALIVE_TIMEOUT,
 };
@@ -173,7 +173,7 @@ impl Sansio {
         Self {
             tunnel: TunnelState::new(
                 TunnelConfig {
-                    static_private,
+                    static_keypair: StaticKeypair::new(static_private),
                     peer_static_public,
                     preshared_key,
                     peer_sockaddr,
@@ -196,12 +196,7 @@ impl Sansio {
             .expect("this crate sends a message")
         {
             SendAction::Send { len } => self.buffer[..usize::from(len)].to_vec(),
-            SendAction::InitiateSession => {
-                self.tunnel
-                    .initiate_session(now)
-                    .expect("the initiation succeeds")
-                    .to_vec()
-            }
+            SendAction::Handshake { initiation } => initiation.to_vec(),
             SendAction::Wait => panic!("a handshake is already in flight"),
             action => panic!("unexpected send action: {action:?}"),
         }
@@ -240,14 +235,6 @@ impl Sansio {
         {
             TimerAction::Nothing => None,
             TimerAction::Send { len } => Some(self.buffer[..usize::from(len)].to_vec()),
-            TimerAction::InitiateSession => {
-                Some(
-                    self.tunnel
-                        .initiate_session(now)
-                        .expect("the initiation succeeds")
-                        .to_vec(),
-                )
-            }
             action => panic!("unexpected timer action: {action:?}"),
         }
     }
