@@ -205,6 +205,7 @@ dependencies = [
  "ana-gotatun",
  "async-channel",
  "async-trait",
+ "blake2",
  "buffa",
  "byteorder",
  "bytes",
@@ -219,6 +220,7 @@ dependencies = [
  "rcgen",
  "scion-connect-rpc",
  "scion-quic",
+ "scion-sdk-buffer-pool",
  "scion-sdk-observability",
  "scion-sdk-utils",
  "sciparse",
@@ -232,6 +234,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "wgx-proto",
+ "x25519-dalek",
  "zerocopy",
 ]
 

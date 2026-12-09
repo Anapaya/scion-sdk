@@ -14,7 +14,10 @@
 //! Module for common helper functions used by both the client and server edge
 //! tunn states.
 
-use std::{collections::VecDeque, net::IpAddr};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+};
 
 use ana_gotatun::{
     noise::{Tunn, TunnResult},
@@ -22,7 +25,19 @@ use ana_gotatun::{
 };
 use sciparse::address::ip_socket_addr::ScionSocketIpAddr;
 
-use crate::fragmenting::{Fragmenter, FragmenterSendError};
+use crate::fragmenting::{Fragmenter, FragmenterSendError, MAX_MTU, proto::FragmentFrameHeader};
+
+/// The headroom of a fragment for the encryption in place: the header of the
+/// data message and the fragment header.
+pub const HEADROOM: usize = wgx_proto::queued::HEADROOM + FragmentFrameHeader::SIZE;
+
+/// The tailroom of a fragment for the encryption in place: the tag of the data
+/// message.
+pub const TAILROOM: usize = wgx_proto::queued::TAILROOM;
+
+/// The length of the longest datagram of edge-tun: a data message that carries
+/// a fragment frame of [`MAX_MTU`] bytes.
+pub const MAX_DATAGRAM_LEN: usize = wgx_proto::DATA_OVERHEAD + MAX_MTU;
 
 /// Maximum per-packet buffer size for WireGuard tunnel packets.
 ///
@@ -41,6 +56,24 @@ pub trait AsIpAddr {
 impl AsIpAddr for ScionSocketIpAddr {
     fn ip(&self) -> Option<IpAddr> {
         Some(self.ip())
+    }
+}
+
+/// A network address with an IP address and a port.
+pub trait AsSocketAddr {
+    /// Returns the IP address and the port of this address.
+    fn socket_addr(&self) -> SocketAddr;
+}
+
+impl AsSocketAddr for ScionSocketIpAddr {
+    fn socket_addr(&self) -> SocketAddr {
+        ScionSocketIpAddr::socket_addr(self)
+    }
+}
+
+impl AsSocketAddr for SocketAddr {
+    fn socket_addr(&self) -> SocketAddr {
+        *self
     }
 }
 

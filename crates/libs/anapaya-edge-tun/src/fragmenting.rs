@@ -32,6 +32,8 @@
 //! .-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-.
 //! |       frame offset            |L|            reserved         |
 //! .-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-.
+//! |                           reserved                            |
+//! .-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-.
 //! |                                                               |
 //! .                     ...  payload  ...                         .
 //! |                                                               |
@@ -40,6 +42,9 @@
 //! stream offset: 64 bits - The offset in bytes of the start of the packet in the stream.
 //! frame offset: 16 bits - The offset in bytes of the start of the fragment in the packet.
 //! L: 1 bit - Last fragment flag.
+//! reserved: The sender writes zeros. The receiver ignores the reserved bits.
+//!   The last 32 reserved bits pad the header to 16 bytes for alignment, so the payload starts at
+//!   a 16-byte aligned offset.
 //! payload: variable length - The fragment payload.
 //!
 //! ## Logic
@@ -257,6 +262,10 @@ impl Defragmenter {
     ///
     /// If a packet is fully reassembled, it is returned as PacketRef.
     /// If the fragment could not be inserted, an error is returned.
+    ///
+    /// If the frame holds a whole packet
+    /// ([`FragmentFrameHeader::is_whole_packet`]), the payload of the
+    /// returned [`PacketRef`] is the fragment in `frame`.
     #[inline]
     pub fn recv<'this, 'buf: 'this>(
         &'this mut self,
@@ -321,7 +330,7 @@ impl DefragmenterInner {
             FragmentFrameRef::from_slice(data).ok_or(DefragmentInsertError::InvalidHeader)?;
 
         // Fast path for single-frame packets
-        if frame.header.is_last() && frame.header.frame_offset == 0 {
+        if frame.header.is_whole_packet() {
             return Ok(Some(PacketRef {
                 stream_offset: frame.header.stream_offset,
                 payload: frame.fragment,
@@ -745,16 +754,29 @@ pub mod proto {
     }
 
     impl FragmentFrameHeader {
-        /// Wire encoded size
+        /// Wire encoded size.
+        ///
+        /// The fields take 12 bytes. The reserved bytes 12 to 15 pad the header to 16 bytes for
+        /// alignment, see the protocol in [crate::fragmenting].
+        ///
+        /// The size is part of the wire format. Peers read the payload from byte 16, so a smaller
+        /// header breaks the clients that are in use.
         pub const SIZE: usize = 16;
 
         const STREAM_OFFSET_RANGE: std::ops::Range<usize> = 0..8;
         const FRAME_OFFSET_RANGE: std::ops::Range<usize> = 8..10;
         const FLAGS_RANGE: std::ops::Range<usize> = 10..12;
+        const RESERVED_RANGE: std::ops::Range<usize> = 12..16;
 
         /// Returns true if the fragment header contains the LAST flag.
         pub fn is_last(&self) -> bool {
             (self.flags & FragmentFlags::LAST as u16) != 0
+        }
+
+        /// Returns true if the frame holds a whole packet: the first fragment
+        /// of the packet is also the last one.
+        pub fn is_whole_packet(&self) -> bool {
+            self.is_last() && self.frame_offset == 0
         }
 
         /// Creates a FragmentFrameHeader from a byte slice
@@ -787,6 +809,7 @@ pub mod proto {
             BigEndian::write_u64(&mut bytes[Self::STREAM_OFFSET_RANGE], self.stream_offset);
             BigEndian::write_u16(&mut bytes[Self::FRAME_OFFSET_RANGE], self.frame_offset);
             BigEndian::write_u16(&mut bytes[Self::FLAGS_RANGE], self.flags);
+            bytes[Self::RESERVED_RANGE].fill(0);
         }
     }
 }
@@ -1038,6 +1061,19 @@ mod tests {
             });
             assert_eq!(res, Err(FragmenterSendError::EmptyPacket));
             assert_eq!(count, 0);
+        }
+
+        #[test]
+        fn the_header_has_zeros_in_the_reserved_bytes() {
+            let header = proto::FragmentFrameHeader {
+                stream_offset: u64::MAX,
+                frame_offset: u16::MAX,
+                flags: FragmentFlags::LAST as u16,
+            };
+            let mut bytes = [0xffu8; proto::FragmentFrameHeader::SIZE];
+            header.copy_to_slice(&mut bytes);
+            assert_eq!(bytes[12..], [0u8; 4]);
+            assert_eq!(proto::FragmentFrameHeader::from_slice(&bytes), Some(header));
         }
     }
 

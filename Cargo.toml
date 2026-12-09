@@ -49,6 +49,7 @@ scion-sdk-observability = { path = "crates/libs/scion-sdk-observability", versio
 scion-sdk-token-validator = { path = "crates/libs/scion-sdk-token-validator", version = "0.9.0" }
 scion-sdk-utils = { path = "crates/libs/scion-sdk-utils", version = "0.9.0" }
 scion-trc = { path = "crates/libs/scion-trc", version = "0.9.0" }
+wgx-proto = { path = "crates/libs/wgx-proto", version = "0.9.0" }
 
 pocketscion = { path = "crates/pocketscion", version = "0.9.0" }
 
