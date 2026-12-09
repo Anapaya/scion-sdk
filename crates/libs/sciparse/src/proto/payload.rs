@@ -99,6 +99,42 @@ impl Display for ProtocolNumber {
     }
 }
 
+/// Skips the SCION extension headers at the start of a packet payload and returns the upper-layer
+/// protocol together with the bytes that follow the extension headers.
+///
+/// `next_header` is the NextHdr field of the SCION common header and `payload` the packet payload
+/// that follows the SCION header. An extension header starts with a NextHdr byte and an ExtLen
+/// byte, and is `(ExtLen + 1) * 4` bytes long.
+///
+/// A packet carries at most one Hop-by-Hop Options header, directly after the SCION header, and at
+/// most one End-to-End Options header, after the SCION header or the Hop-by-Hop Options header.
+/// Returns `None` if the extension headers violate this order or are truncated.
+pub fn skip_extension_headers(
+    next_header: ProtocolNumber,
+    payload: &[u8],
+) -> Option<(ProtocolNumber, &[u8])> {
+    let mut next_header = next_header;
+    let mut rest = payload;
+    let mut seen_hbh = false;
+    let mut seen_e2e = false;
+
+    loop {
+        match next_header {
+            ProtocolNumber::Hbh if !seen_hbh && !seen_e2e => seen_hbh = true,
+            ProtocolNumber::E2e if !seen_e2e => seen_e2e = true,
+            ProtocolNumber::Hbh | ProtocolNumber::E2e => return None,
+            upper_layer => return Some((upper_layer, rest)),
+        }
+
+        let [ext_next_header, ext_len, ..] = *rest else {
+            return None;
+        };
+        let ext_size = (usize::from(ext_len) + 1) * 4;
+        rest = rest.get(ext_size..)?;
+        next_header = ProtocolNumber::from(ext_next_header);
+    }
+}
+
 /// Support for [`proptest::arbitrary`].
 #[cfg(feature = "proptest")]
 pub mod ptest {
