@@ -18,11 +18,14 @@ bytes = { workspace = true }
 quinn-udp = { workspace = true }
 reqwest-connect-rpc = { workspace = true }
 rustls = { workspace = true }
+scion-sdk-buffer-pool = { workspace = true }
 scion-sdk-utils = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+wgx-proto = { workspace = true }
+x25519-dalek = { workspace = true }
 x509-cert = { workspace = true }
 zerocopy = { workspace = true }
 

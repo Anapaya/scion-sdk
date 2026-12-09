@@ -12,24 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{sync::Arc, time::Duration};
-
-use ana_gotatun::{
-    noise::rate_limiter::RateLimiter,
-    x25519::{self, PublicKey},
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
 };
+
+use ana_gotatun::x25519::{self, PublicKey};
 use bytes::BytesMut;
 use reqwest_connect_rpc::token_source::mock::MockTokenSource;
+use scion_sdk_buffer_pool::BufferPool;
 use sciparse::{
     core::encode::WireEncode, dataplane_path::model::DpPath, packet::model::ScionUdpPacket,
 };
-use snap_tun::{client::SnapTunEndpoint, server::SnapTunServer};
+use snap_tun::{
+    client::SnapTunEndpoint,
+    server::{PendingBudget, SnapTunServer},
+};
 use tokio::task::JoinHandle;
 
 use super::{
     mocks::{MockAuthorization, MockControlPlaneClient},
-    server_harness::ServerHarness,
+    server_harness::{ServerHarness, UDP_BUFFER_SIZE},
 };
+
+/// Returns a pool for the buffers of a server.
+pub fn server_pool() -> BufferPool {
+    BufferPool::new(UDP_BUFFER_SIZE, 64)
+}
 
 /// Build a test SCION packet with the given payload
 pub fn build_test_scion_packet(payload: &[u8]) -> BytesMut {
@@ -118,12 +127,15 @@ pub async fn setup_test_environment() -> TestEnvironment {
     mock_authz.authorize_for_duration(*client_public_key.as_bytes(), Duration::from_secs(3600));
 
     // Create and start server harness
-    let rate_limiter = Arc::new(RateLimiter::new(&server_public_key, 100));
     let server = SnapTunServer::new(
         server_static_secret.clone(),
-        rate_limiter,
+        100,
         mock_authz.clone(),
-    );
+        server_pool(),
+        PendingBudget::new(usize::MAX),
+        Instant::now(),
+    )
+    .expect("the handshake limit is valid");
 
     let harness = Arc::new(
         ServerHarness::new(server, "127.0.0.1:0".parse().unwrap())

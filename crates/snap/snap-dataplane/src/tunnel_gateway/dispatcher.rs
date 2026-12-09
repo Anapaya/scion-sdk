@@ -15,20 +15,21 @@
 
 use std::net::SocketAddr;
 
-use ana_gotatun::packet::WgData;
-use scion_sdk_buffer_pool::{BufferPool, PooledBuf};
+use scion_sdk_buffer_pool::{BufferPool, PacketBuf};
 use sciparse::{core::view::View, packet::view::ScionPacketView};
+use snap_tun::server::{HEADROOM, TAILROOM};
 use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 use crate::{
     dispatcher::Dispatcher,
-    tunnel_gateway::{gateway::PACKET_BUF_SIZE, metrics::TunnelGatewayDispatcherMetrics},
+    tunnel_gateway::{
+        gateway::{MAX_PACKET_LEN, PACKET_BUF_SIZE},
+        metrics::TunnelGatewayDispatcherMetrics,
+    },
 };
 
 const OUTBOUND_QUEUE_SIZE: usize = 1024;
 const BUFFER_POOL_MAX_IDLE: usize = 1024;
-/// The largest SCION packet that fits into a datagram of the batch sender after encryption.
-const MAX_PACKET_LEN: usize = PACKET_BUF_SIZE - WgData::OVERHEAD;
 
 /// The implementation of the tunnel gateway dispatcher.
 #[derive(Clone)]
@@ -37,8 +38,10 @@ pub struct TunnelGatewayDispatcher {
     pool: BufferPool,
     // The outbound queue contains the packets coming from the SCION network
     // headed towards the endhosts. The socket address is parsed out from the
-    // packet and is redundant with the one indicated by the packet.
-    outbound_queue: Sender<(SocketAddr, PooledBuf)>,
+    // packet and is redundant with the one indicated by the packet. Each buffer
+    // has HEADROOM bytes of headroom and at least TAILROOM bytes of tailroom, so
+    // that the gateway encrypts the packet in place.
+    outbound_queue: Sender<(SocketAddr, PacketBuf)>,
 }
 
 impl TunnelGatewayDispatcher {
@@ -101,10 +104,9 @@ impl Dispatcher for TunnelGatewayDispatcher {
             }
         };
 
-        let pooled_packet = self
-            .pool
-            .get_copy(packet.as_slice())
-            .expect("a packet of at most MAX_PACKET_LEN bytes fits into a pool buffer");
+        let pooled_packet =
+            PacketBuf::copy_with_room(&self.pool, HEADROOM, packet.as_slice(), TAILROOM)
+                .expect("a packet of at most MAX_PACKET_LEN bytes fits into a pool buffer");
 
         match self.outbound_queue.try_send((sock_addr, pooled_packet)) {
             Ok(_) => {}
@@ -117,7 +119,7 @@ impl Dispatcher for TunnelGatewayDispatcher {
 /// This is the type that is plugged into the TunnelGateway.
 pub struct TunnelGatewayDispatcherReceiver {
     pub(crate) pool: BufferPool,
-    pub(crate) outbound_queue: Receiver<(SocketAddr, PooledBuf)>,
+    pub(crate) outbound_queue: Receiver<(SocketAddr, PacketBuf)>,
 }
 
 #[cfg(test)]
@@ -198,6 +200,8 @@ mod tests {
             .expect("expected the packet to be queued");
         assert_eq!(addr, "10.0.0.2:1235".parse().unwrap());
         assert_eq!(&packet[..], raw.as_slice());
+        assert_eq!(packet.headroom(), HEADROOM);
+        assert_eq!(packet.tailroom(), TAILROOM);
         assert_eq!(metrics.too_large.get(), 0);
     }
 }

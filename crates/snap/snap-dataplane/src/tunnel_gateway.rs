@@ -113,7 +113,9 @@ pub fn start_tunnel_gateway<A, D, O>(
     );
     let token = tasks.cancellation_token();
     tasks.spawn_cancellable_task(async move {
-        tun_gateway.start_server(token).await;
-        Ok(())
+        tun_gateway
+            .start_server(token)
+            .await
+            .map_err(std::io::Error::other)
     });
 }

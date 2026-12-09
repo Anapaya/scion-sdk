@@ -13,25 +13,21 @@
 // limitations under the License.
 
 use std::{
-    collections::VecDeque,
     net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use ana_gotatun::{
-    noise::TunnResult,
-    packet::{Packet, WgKind},
-};
 use bytes::BytesMut;
-use snap_tun::server::{SnapTunAuthorization, SnapTunServer};
+use scion_sdk_buffer_pool::{BufferPool, PacketBuf};
+use snap_tun::server::{HEADROOM, IncomingAction, SnapTunAuthorization, SnapTunServer, TAILROOM};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const UDP_BUFFER_SIZE: usize = 65535;
+pub(crate) const UDP_BUFFER_SIZE: usize = 65535;
 
 /// Server harness that drives the SnapTunServer state machine
 /// Uses real UDP socket for client-server communication and channels for tunnel interface
@@ -51,6 +47,8 @@ pub struct ServerHarness<T: SnapTunAuthorization> {
     cancel_token: CancellationToken,
     /// If set, the server sends each tunnel data packet twice.
     duplicate_data_packets: AtomicBool,
+    /// The buffers of the server.
+    pool: BufferPool,
 }
 
 impl<T: SnapTunAuthorization + 'static> ServerHarness<T> {
@@ -74,19 +72,19 @@ impl<T: SnapTunAuthorization + 'static> ServerHarness<T> {
             tunnel_to_server_tx: to_server_tx,
             cancel_token: CancellationToken::new(),
             duplicate_data_packets: AtomicBool::new(false),
+            pool: super::test_helpers::server_pool(),
         })
     }
 
     /// Run the server I/O loop until cancelled
     pub async fn run(&self) {
-        let mut send_queue = VecDeque::<WgKind>::new();
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut to_server_rx = self.tunnel_to_server_rx.lock().await;
 
         loop {
-            let mut buf = BytesMut::zeroed(UDP_BUFFER_SIZE);
+            let mut buf = self.pool.get();
 
             tokio::select! {
                 _ = self.cancel_token.cancelled() => {
@@ -99,30 +97,19 @@ impl<T: SnapTunAuthorization + 'static> ServerHarness<T> {
                     match result {
                         Ok((n, from)) => {
                             buf.truncate(n);
-                            let packet = Packet::from_bytes(buf);
-
                             let mut server = self.server.lock().await;
-                            let result = server.handle_incoming_packet(packet, from, &mut send_queue);
-
-                            // If packet should go to tunnel, send it to the test
-                            if let TunnResult::WriteToTunnel(mut p) = result {
-                                let buf = p.buf_mut().to_owned();
-                                if !buf.is_empty() {
-                                    // Send decrypted packet to test
-                                    let _ = self.tunnel_from_server_tx.send((buf, from));
+                            match server.handle_incoming(Instant::now(), from, &mut buf) {
+                                Ok(IncomingAction::Reply { len }) => {
+                                    let _ = self.network_socket.send_to(&buf[..len], from).await;
                                 }
+                                Ok(IncomingAction::Forward { packet, .. }) => {
+                                    let _ = self.tunnel_from_server_tx.send((BytesMut::from(&buf[packet]), from));
+                                }
+                                Ok(_) => {}
+                                Err(e) => tracing::debug!(err=?e, "server rejected an incoming packet"),
                             }
-
-                            // Send all queued packets back to the sender
-                            use zerocopy::IntoBytes as _;
-                            while let Some(wg_packet) = send_queue.pop_front() {
-                                let bytes = match wg_packet {
-                                    WgKind::HandshakeInit(p) => p.into_bytes(),
-                                    WgKind::HandshakeResp(p) => p.into_bytes(),
-                                    WgKind::CookieReply(p) => p.into_bytes(),
-                                    WgKind::Data(p) => p.into_bytes(),
-                                };
-                                let _ = self.network_socket.send_to(bytes.as_bytes(), from).await;
+                            while let Some((to, message)) = server.poll_transmit() {
+                                self.send_data(&message, to).await;
                             }
                         }
                         Err(e) => {
@@ -133,41 +120,34 @@ impl<T: SnapTunAuthorization + 'static> ServerHarness<T> {
 
                 // Handle outgoing tunnel packets (from test to server)
                 Some((packet, target_addr)) = to_server_rx.recv() => {
-                    use zerocopy::IntoBytes as _;
-                    let packet = Packet::from_bytes(packet);
+                    let buf = PacketBuf::copy_with_room(&self.pool, HEADROOM, &packet, TAILROOM)
+                        .expect("the packet fits into a buffer");
                     let mut server = self.server.lock().await;
-
-                    if let Some(wg_packet) = server.handle_outgoing_packet(packet, target_addr) {
-                        let is_data = matches!(wg_packet, WgKind::Data(_));
-                        let bytes = match wg_packet {
-                            WgKind::HandshakeInit(p) => p.into_bytes(),
-                            WgKind::HandshakeResp(p) => p.into_bytes(),
-                            WgKind::CookieReply(p) => p.into_bytes(),
-                            WgKind::Data(p) => p.into_bytes(),
-                        };
-                        let _ = self.network_socket.send_to(bytes.as_bytes(), target_addr).await;
-                        if is_data && self.duplicate_data_packets.load(Ordering::Relaxed) {
-                            let _ = self.network_socket.send_to(bytes.as_bytes(), target_addr).await;
-                        }
+                    if let Err(e) = server.handle_outgoing(Instant::now(), target_addr, buf) {
+                        tracing::debug!(err=?e, "server rejected an outgoing packet");
+                    }
+                    while let Some((to, message)) = server.poll_transmit() {
+                        self.send_data(&message, to).await;
                     }
                 }
 
                 // Timer tick for keepalive/handshake
                 _ = timer.tick() => {
-                    use zerocopy::IntoBytes as _;
                     let mut server = self.server.lock().await;
-                    let packets = server.update_timers();
-                    for (target_addr, wg_packet) in packets {
-                        let bytes = match wg_packet {
-                            WgKind::HandshakeInit(p) => p.into_bytes(),
-                            WgKind::HandshakeResp(p) => p.into_bytes(),
-                            WgKind::CookieReply(p) => p.into_bytes(),
-                            WgKind::Data(p) => p.into_bytes(),
-                        };
-                        let _ = self.network_socket.send_to(bytes.as_bytes(), target_addr).await;
+                    server.update_timers(Instant::now());
+                    while let Some((to, message)) = server.poll_transmit() {
+                        let _ = self.network_socket.send_to(&message, to).await;
                     }
                 }
             }
+        }
+    }
+
+    /// Sends a data message, twice if the harness duplicates data packets.
+    async fn send_data(&self, message: &[u8], target_addr: SocketAddr) {
+        let _ = self.network_socket.send_to(message, target_addr).await;
+        if self.duplicate_data_packets.load(Ordering::Relaxed) {
+            let _ = self.network_socket.send_to(message, target_addr).await;
         }
     }
 

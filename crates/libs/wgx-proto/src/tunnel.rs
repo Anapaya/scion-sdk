@@ -299,6 +299,14 @@ impl TunnelState {
             .map(|_| self.timers.time_since_last_handshake(now))
     }
 
+    /// Returns the time since the tunnel last answered an initiation of the
+    /// peer, if it ever answered one. Each answer starts the time again.
+    #[must_use]
+    pub fn time_since_last_response(&self, now: Instant) -> Option<Duration> {
+        self.time_response_sent
+            .map(|sent| now.saturating_duration_since(sent))
+    }
+
     /// Handles a message that arrived from the network.
     ///
     /// `buffer` holds exactly the message. The method decrypts in the buffer,

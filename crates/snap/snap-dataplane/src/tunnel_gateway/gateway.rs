@@ -14,19 +14,13 @@
 //! Gateway
 
 use std::{
-    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use ana_gotatun::{
-    noise::{TunnResult, rate_limiter::RateLimiter},
-    packet::{Packet, WgKind},
-    x25519,
-};
 use prometheus::IntGauge;
-use scion_sdk_buffer_pool::{BufferPool, PooledBuf};
+use scion_sdk_buffer_pool::{BufferPool, PacketBuf};
 use sciparse::{
     address::{addr::ScionAddr, host_addr::ScionHostAddr},
     core::{
@@ -39,11 +33,15 @@ use sciparse::{
     payload::scmp::{self, types::ScmpParameterProblemCode},
 };
 use snap_tun::{
-    server::{HandleIncomingPacketResult, SnapTunAuthorization, SnapTunServer},
+    server::{
+        BuildError, HEADROOM, IncomingAction, MAX_LIMIT, PendingBudget, ServerError,
+        SnapTunAuthorization, SnapTunServer, TAILROOM,
+    },
     udp_batch::{QueuePacketError, RecvBatchError, UdpBatchReceiver, UdpBatchSender},
 };
 use tokio::{net::UdpSocket, sync::mpsc::Receiver, time::interval};
 use tokio_util::sync::CancellationToken;
+use x25519_dalek::StaticSecret;
 
 use crate::{
     dispatcher::Dispatcher,
@@ -58,23 +56,29 @@ use crate::{
 // The size of the buffer for receiving and sending packets. This should be large
 // enough to accommodate jumbo frames, which can be up to 9 KiB = 9216 Bytes.
 pub(crate) const PACKET_BUF_SIZE: usize = 9216;
+/// The largest SCION packet that fits into a datagram of the batch sender after encryption.
+pub(crate) const MAX_PACKET_LEN: usize = PACKET_BUF_SIZE - HEADROOM - TAILROOM;
 // The batch size for receiving and sending packets.
 pub(crate) const BATCH_SIZE: usize = 64;
-// Assuming a packet size of 1 KiB, 50*1024*1024 Bytes = 50 MiB ~= 500 Mbps.
-pub(crate) const PACKET_PER_SEC_LIMIT: u64 = 50 * 1024;
+/// The number of handshakes in one second after which the server asks each
+/// handshake for a cookie. This is the largest limit that the rate limiter takes.
+pub(crate) const HANDSHAKE_LIMIT: u64 = MAX_LIMIT;
+/// The number of bytes that all tunnels keep together while they wait for a session. This is
+/// 2048 buffers of [`PACKET_BUF_SIZE`] bytes (18 MiB).
+pub(crate) const MAX_PENDING_BYTES: usize = 2048 * PACKET_BUF_SIZE;
 
 /// The tunnel gateway.
 pub struct TunnelGateway<A, D, O: ?Sized> {
     /// The socket shared by the server (which in our case is just handling
     /// inbound traffic) and the dispatcher (which processes outbound traffic).
     socket: tokio::net::UdpSocket,
-    static_server_secret: x25519::StaticSecret,
+    static_server_secret: StaticSecret,
     authz: Arc<A>,
     pool: BufferPool,
     /// The receiving end of the outbound queue, containing SCION packets
     /// dispatched to endhosts. The first entry of the pair is the socket
     /// address that the packet should be sent to.
-    outbound_queue: Receiver<(SocketAddr, PooledBuf)>,
+    outbound_queue: Receiver<(SocketAddr, PacketBuf)>,
     dispatcher: Arc<D>,
     observer: Arc<O>,
     metrics: TunnelGatewayMetrics,
@@ -89,7 +93,7 @@ where
     /// Create new tunnel gateway exposed on `socket`.
     pub fn new(
         socket: tokio::net::UdpSocket,
-        static_server_secret: x25519::StaticSecret,
+        static_server_secret: StaticSecret,
         authz: Arc<A>,
         dispatcher: Arc<D>,
         observer: Arc<O>,
@@ -112,32 +116,53 @@ where
         }
     }
 
+    /// Encrypts an outbound packet, counts it and observes it.
+    /// [`SnapTunServer::poll_transmit`] then gives out the message for
+    /// `target`.
+    ///
+    /// `packet` is the SCION packet, with at least [`HEADROOM`] bytes of
+    /// headroom and [`TAILROOM`] bytes of tailroom. The method counts and
+    /// observes a packet that the tunnel keeps until it has a session at once.
+    /// The gateway does not count the packet again when
+    /// [`SnapTunServer::poll_transmit`] gives it out.
     fn handle_outgoing_packet(
         observer: &O,
         metrics: &TunnelGatewayMetrics,
         snaptun_srv: &mut SnapTunServer<A>,
-        packet: Packet,
+        now: Instant,
+        packet: PacketBuf,
         target: SocketAddr,
-    ) -> Option<WgKind> {
+    ) {
         let packet_meta = Self::outbound_packet_meta(&packet);
-        let Some(handled) = snaptun_srv.handle_outgoing_packet_with_session(packet, target) else {
-            metrics
-                .dropped_packets
-                .to_endhost_no_authorized_tunnel
-                .inc();
-            return None;
+        let session_data = match snaptun_srv.handle_outgoing(now, target, packet) {
+            Ok(session_data) => session_data,
+            Err(ServerError::QueueFull) => {
+                metrics.dropped_packets.to_endhost_tunnel_queue_full.inc();
+                return;
+            }
+            Err(ServerError::Unconfirmed) => {
+                metrics.dropped_packets.to_endhost_tunnel_unconfirmed.inc();
+                return;
+            }
+            Err(ServerError::NoTunnel) => {
+                metrics.dropped_packets.to_endhost_no_tunnel.inc();
+                return;
+            }
+            Err(ServerError::Unauthorized) => {
+                metrics.dropped_packets.to_endhost_unauthorized.inc();
+                return;
+            }
+            Err(e) => {
+                metrics.dropped_datagrams.to_endhost_internal_error.inc();
+                tracing::debug!(err=%e, ?target, "could not encrypt outbound packet");
+                return;
+            }
         };
 
         if let Some(packet_meta) = packet_meta {
             metrics.to_endhost.count(packet_meta.packet_len);
-            observer.observe_packet(
-                handled.processed_at,
-                handled.session_data.as_ref(),
-                packet_meta,
-            );
+            observer.observe_packet(now, session_data.as_ref(), packet_meta);
         }
-
-        handled.network_packet
     }
 
     fn observed_packet_meta(
@@ -154,12 +179,12 @@ where
         }
     }
 
-    fn outbound_packet_meta(packet: &Packet) -> Option<ObservedPacketMeta> {
+    fn outbound_packet_meta(packet: &[u8]) -> Option<ObservedPacketMeta> {
         // Outbound queue entries are copied from packets that already passed
         // dispatcher classification, so the egress accounting path only needs a
         // zero-copy SCION header parse to recover src/dst IA and packet length
-        // before ownership of the buffer moves into WireGuard encapsulation.
-        let (view, _) = ScionPacketView::try_from_slice(&packet[..]).ok()?;
+        // before WireGuard encrypts the buffer in place.
+        let (view, _) = ScionPacketView::try_from_slice(packet).ok()?;
 
         Some(Self::observed_packet_meta(
             view,
@@ -167,12 +192,20 @@ where
         ))
     }
 
-    /// start the server
-    pub async fn start_server(mut self, cancel: CancellationToken) {
-        let pubkey = x25519::PublicKey::from(&self.static_server_secret);
-        let rate_limiter = Arc::new(RateLimiter::new(&pubkey, PACKET_PER_SEC_LIMIT));
-        let mut snaptun_srv =
-            SnapTunServer::new(self.static_server_secret, rate_limiter, self.authz);
+    /// Runs the server until `cancel` is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server cannot create its rate limiter.
+    pub async fn start_server(mut self, cancel: CancellationToken) -> Result<(), BuildError> {
+        let mut snaptun_srv = SnapTunServer::new(
+            self.static_server_secret,
+            HANDSHAKE_LIMIT,
+            self.authz,
+            self.pool.clone(),
+            PendingBudget::new(MAX_PENDING_BYTES),
+            Instant::now(),
+        )?;
         let mut timer = interval(Duration::from_millis(250));
         let socket = self.socket;
         let metrics = self.metrics;
@@ -183,7 +216,6 @@ where
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         );
         let server_task = async move {
-            let mut send_to_network: VecDeque<WgKind> = Default::default();
             let mut receiver: UdpBatchReceiver<BATCH_SIZE> = match UdpBatchReceiver::new(&socket) {
                 Ok(receiver) => receiver,
                 Err(err) => {
@@ -192,7 +224,7 @@ where
                 }
             };
             let mut sender =
-                match UdpBatchSender::<Packet, BATCH_SIZE, PACKET_BUF_SIZE>::new(&socket) {
+                match UdpBatchSender::<PacketBuf, BATCH_SIZE, PACKET_BUF_SIZE>::new(&socket) {
                     Ok(sender) => sender,
                     Err(err) => {
                         tracing::error!(err=?err, "could not initialize batched UDP sender");
@@ -202,53 +234,21 @@ where
             loop {
                 tokio::select! {
                     recv_res = receiver.recv_batch(&socket, |in_pkt, from| {
-                        let handled = snaptun_srv.handle_incoming_packet_with_session(
-                            Packet::copy_from(&in_pkt[..]),
-                            from,
-                            &mut send_to_network,
-                        );
-
-                        while let Some(pkt) = send_to_network.pop_front() {
-                            Self::try_queue_batched_packet(
-                                &socket,
-                                &mut sender,
-                                Self::wg_kind_to_bytes(pkt),
-                                from,
-                                &metrics,
-                            );
-                        }
-
-                        match handled {
-                            HandleIncomingPacketResult::Result {
-                                result: TunnResult::Done,
-                            } => {},
-                            HandleIncomingPacketResult::Result {
-                                result: TunnResult::Err(wire_guard_error),
-                            } => {
-                                metrics.dropped_datagrams.to_scion_router_wireguard_error.inc();
-                                tracing::error!(err=?wire_guard_error, "wireguard error on incoming packet");
-                            },
-                            HandleIncomingPacketResult::Unauthorized => {
-                                metrics.dropped_datagrams.to_scion_router_unauthorized.inc();
-                            },
-                            HandleIncomingPacketResult::Result {
-                                result: TunnResult::WriteToNetwork(_wg_kind),
-                            } => {
-                                metrics.dropped_datagrams.to_scion_router_internal_error.inc();
-                                tracing::error!(
-                                    "unexpected TunnResult::WriteToNetwork for incoming packet; \
-                                     expected Done, Err, or WriteToTunnel; dropping packet"
-                                );
-                            },
-                            HandleIncomingPacketResult::Forwarded {
-                                packet,
-                                processed_at,
-                                session_data,
-                            } => {
-                                match inbound_datagram_check(&packet[..], from.ip()) {
+                        let now = Instant::now();
+                        match snaptun_srv.handle_incoming(now, from, in_pkt) {
+                            Ok(IncomingAction::Reply { len }) => {
+                                match self.pool.get_copy(&in_pkt[..len]) {
+                                    Ok(reply) => Self::try_queue_batched_packet(
+                                        &socket, &mut sender, PacketBuf::new(reply), from, &metrics,
+                                    ),
+                                    Err(_) => metrics.dropped_datagrams.to_endhost_too_large.inc(),
+                                }
+                            }
+                            Ok(IncomingAction::Forward { session_data, packet }) => {
+                                match inbound_datagram_check(&in_pkt[packet], from.ip()) {
                                     Ok(view) => {
                                         self.observer.observe_packet(
-                                            processed_at,
+                                            now,
                                             session_data.as_ref(),
                                             Self::observed_packet_meta(
                                                 view,
@@ -261,7 +261,10 @@ where
                                         tracing::debug!(err=%e, "Inbound datagram check failed");
                                         Self::count_policy_drop(&metrics, &e);
                                         // Use the first assigned address for the SCMP reply.
-                                        let mut target_buf = self.pool.get();
+                                        let mut target_buf = PacketBuf::new(self.pool.get());
+                                        target_buf
+                                            .keep(HEADROOM, MAX_PACKET_LEN)
+                                            .expect("a pool buffer is larger than the headroom and the tailroom");
                                         match Self::create_scmp_error(
                                             e,
                                             local_addr,
@@ -272,24 +275,16 @@ where
                                             &mut target_buf,
                                         ) {
                                             Ok(n) => {
-                                                // XXX: This path allocates twice. `Packet::copy_from`
-                                                // copies the SCMP error, and ana-gotatun allocates a
-                                                // new buffer when it encrypts the packet.
-                                                if let Some(handled) = snaptun_srv
-                                                    .handle_outgoing_packet_with_session(
-                                                        Packet::copy_from(&target_buf[..n]),
-                                                        from,
-                                                    )
-                                                {
-                                                    metrics.to_endhost.count(n);
-                                                    if let Some(out_pkt) = handled.network_packet {
-                                                        Self::try_queue_batched_packet(
-                                                            &socket,
-                                                            &mut sender,
-                                                            Self::wg_kind_to_bytes(out_pkt),
-                                                            from,
-                                                            &metrics,
-                                                        );
+                                                target_buf
+                                                    .keep(0, n)
+                                                    .expect("the SCMP error fits into the packet");
+                                                match snaptun_srv.handle_outgoing(now, from, target_buf) {
+                                                    Ok(_) => metrics.to_endhost.count(n),
+                                                    Err(ServerError::QueueFull) => {
+                                                        metrics.dropped_packets.to_endhost_tunnel_queue_full.inc();
+                                                    }
+                                                    Err(e) => {
+                                                        tracing::debug!(err=%e, "could not encrypt SCMP error packet");
                                                     }
                                                 }
                                             },
@@ -300,22 +295,26 @@ where
                                     }
                                 }
                             }
-                            HandleIncomingPacketResult::Result {
-                                result: TunnResult::WriteToTunnel(_packet),
-                            } => {
+                            Ok(IncomingAction::Nothing) => {}
+                            Ok(_) => {
                                 metrics.dropped_datagrams.to_scion_router_internal_error.inc();
-                                tracing::error!(
-                                    "unexpected plain WriteToTunnel result from incoming packet handling; \
-                                     expected forwarded packet metadata; dropping packet"
-                                );
-                            },
-                            _ => {
+                                tracing::error!("unknown result from incoming packet handling; dropping packet");
+                            }
+                            Err(ServerError::Unauthorized) => {
+                                metrics.dropped_datagrams.to_scion_router_unauthorized.inc();
+                            }
+                            Err(ServerError::RateLimited) => {
+                                metrics.dropped_datagrams.to_scion_router_rate_limited.inc();
+                            }
+                            Err(ServerError::Internal) => {
                                 metrics.dropped_datagrams.to_scion_router_internal_error.inc();
-                                tracing::error!(
-                                    "unknown result from incoming packet handling; dropping packet"
-                                );
-                            },
+                            }
+                            Err(e) => {
+                                metrics.dropped_datagrams.to_scion_router_wireguard_error.inc();
+                                tracing::error!(err=%e, "wireguard error on incoming packet");
+                            }
                         }
+                        Self::queue_transmit(&socket, &mut sender, &mut snaptun_srv, &metrics);
                         Ok::<(), std::convert::Infallible>(())
                     }) => {
                         match recv_res {
@@ -331,50 +330,37 @@ where
                             tracing::info!("outbound channel closed");
                             break;
                         };
+                        let now = Instant::now();
 
-                        if let Some(out_pkt) = Self::handle_outgoing_packet(
+                        Self::handle_outgoing_packet(
                             self.observer.as_ref(),
                             &metrics,
                             &mut snaptun_srv,
-                            Packet::copy_from(&packet[..]),
+                            now,
+                            packet,
                             target,
-                        ) {
-                            Self::try_queue_batched_packet(
-                                &socket,
-                                &mut sender,
-                                Self::wg_kind_to_bytes(out_pkt),
-                                target,
-                                &metrics,
-                            );
-                        }
+                        );
+                        Self::queue_transmit(&socket, &mut sender, &mut snaptun_srv, &metrics);
                         while !sender.is_full() {
                             let Ok((target, packet)) = self.outbound_queue.try_recv() else {
                                 break;
                             };
-                            let Some(out_pkt) = Self::handle_outgoing_packet(
+                            Self::handle_outgoing_packet(
                                 self.observer.as_ref(),
                                 &metrics,
                                 &mut snaptun_srv,
-                                Packet::copy_from(&packet[..]),
+                                now,
+                                packet,
                                 target,
-                            ) else {
-                                continue;
-                            };
-                            Self::try_queue_batched_packet(
-                                &socket,
-                                &mut sender,
-                                Self::wg_kind_to_bytes(out_pkt),
-                                target,
-                                &metrics,
                             );
+                            Self::queue_transmit(&socket, &mut sender, &mut snaptun_srv, &metrics);
                         }
                         Self::try_flush_batch_log_err(&socket, &mut sender, &metrics);
                     }
                     _ = timer.tick() => {
                         // Update timers inside SnapTun server.
-                        for (addr, action) in snaptun_srv.update_timers() {
-                            Self::try_send_log_err(&socket, &Self::wg_kind_to_bytes(action), addr);
-                        }
+                        snaptun_srv.update_timers(Instant::now());
+                        Self::queue_transmit(&socket, &mut sender, &mut snaptun_srv, &metrics);
                         metrics.tunnels.set(
                             i64::try_from(snaptun_srv.active_tunnel_count()).unwrap_or(i64::MAX),
                         );
@@ -391,28 +377,24 @@ where
         };
 
         cancel.run_until_cancelled_owned(server_task).await;
+        Ok(())
     }
 
-    #[inline]
-    fn wg_kind_to_bytes(wg_kind: WgKind) -> Packet {
-        match wg_kind {
-            WgKind::HandshakeInit(packet) => packet.into_bytes(),
-            WgKind::HandshakeResp(packet) => packet.into_bytes(),
-            WgKind::CookieReply(packet) => packet.into_bytes(),
-            WgKind::Data(packet) => packet.into_bytes(),
-        }
-    }
-
-    #[inline]
-    fn try_send_log_err(socket: &UdpSocket, data: &[u8], target: SocketAddr) {
-        if let Err(e) = socket.try_send_to(data, target) {
-            tracing::error!(data_len=data.len(), err=?e, ?target, "could not send to network");
+    /// Queues each message of [`SnapTunServer::poll_transmit`] for the network.
+    fn queue_transmit(
+        socket: &UdpSocket,
+        sender: &mut UdpBatchSender<PacketBuf, BATCH_SIZE, PACKET_BUF_SIZE>,
+        snaptun_srv: &mut SnapTunServer<A>,
+        metrics: &TunnelGatewayMetrics,
+    ) {
+        while let Some((to, message)) = snaptun_srv.poll_transmit() {
+            Self::try_queue_batched_packet(socket, sender, message, to, metrics);
         }
     }
 
     fn try_flush_batch_log_err(
         socket: &UdpSocket,
-        sender: &mut UdpBatchSender<Packet, BATCH_SIZE, PACKET_BUF_SIZE>,
+        sender: &mut UdpBatchSender<PacketBuf, BATCH_SIZE, PACKET_BUF_SIZE>,
         metrics: &TunnelGatewayMetrics,
     ) {
         let result = sender.try_flush_best_effort(socket);
@@ -432,8 +414,8 @@ where
 
     fn try_queue_batched_packet(
         socket: &UdpSocket,
-        sender: &mut UdpBatchSender<Packet, BATCH_SIZE, PACKET_BUF_SIZE>,
-        packet: Packet,
+        sender: &mut UdpBatchSender<PacketBuf, BATCH_SIZE, PACKET_BUF_SIZE>,
+        packet: PacketBuf,
         target: SocketAddr,
         metrics: &TunnelGatewayMetrics,
     ) {
@@ -481,7 +463,7 @@ where
         counter.inc();
     }
 
-    fn report_dispatch_queue_size(gauge: &IntGauge, queue: &Receiver<(SocketAddr, PooledBuf)>) {
+    fn report_dispatch_queue_size(gauge: &IntGauge, queue: &Receiver<(SocketAddr, PacketBuf)>) {
         gauge.set(i64::try_from(queue.len()).unwrap_or(i64::MAX));
     }
 
@@ -542,7 +524,6 @@ fn create_inbound_scmp_error(err: PacketPolicyError) -> scmp::model::ScmpMessage
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
         net::SocketAddr,
         sync::{Arc, Mutex},
         time::Instant,
@@ -550,8 +531,7 @@ mod tests {
 
     use ana_gotatun::{
         noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
-        packet::WgKind,
-        x25519,
+        packet::{Packet, WgKind},
     };
     use scion_sdk_observability::metrics::registry::MetricsRegistry;
     use sciparse::{
@@ -561,7 +541,9 @@ mod tests {
         packet::model::{ScionRawPacket, ScionUdpPacket},
         payload::ProtocolNumber,
     };
-    use snap_tun::server::{SnapTunAuthorization, SnapTunServer};
+    use snap_tun::server::{MAX_PENDING_PAYLOADS, SnapTunAuthorization, SnapTunServer};
+    use wgx_proto::timers::REJECT_AFTER_TIME;
+    use x25519_dalek::PublicKey;
 
     use super::*;
     use crate::{metrics::DataPlaneMetrics, tunnel_gateway::dispatcher::TunnelGatewayDispatcher};
@@ -599,6 +581,9 @@ mod tests {
         }
     }
 
+    const CLIENT_ADDR: &str = "192.168.1.1:1234";
+    const SERVER_ADDR: &str = "10.0.0.1:5001";
+
     fn test_packet_bytes(src_ia: &str, dst_ia: &str) -> Vec<u8> {
         let src_ia: ProtoIsdAsn = src_ia.parse().unwrap();
         let dst_ia: ProtoIsdAsn = dst_ia.parse().unwrap();
@@ -618,13 +603,171 @@ mod tests {
         raw
     }
 
+    fn pool() -> BufferPool {
+        BufferPool::new(PACKET_BUF_SIZE, 16)
+    }
+
+    fn test_metrics() -> TunnelGatewayMetrics {
+        let registry = MetricsRegistry::new();
+        TunnelGatewayMetrics::new(&registry, &DataPlaneMetrics::new(&registry))
+    }
+
+    /// Returns a client that uses `ana-gotatun`.
+    fn client_tunn(server_public: PublicKey, server_addr: SocketAddr) -> Tunn {
+        let rate_limiter = Arc::new(RateLimiter::new(&server_public, 100));
+        Tunn::new(
+            StaticSecret::from([0u8; 32]),
+            server_public,
+            None,
+            None,
+            0,
+            rate_limiter,
+            server_addr,
+        )
+    }
+
+    /// A server, its pool, and a client that uses `ana-gotatun`, with a handshake
+    /// in progress: the server answered the initiation, and the client did not get
+    /// the answer yet.
+    struct Setup {
+        server: SnapTunServer<TestAuthz>,
+        pool: BufferPool,
+        client: Tunn,
+        /// The handshake response of the server.
+        response: Vec<u8>,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let static_server = StaticSecret::from([2u8; 32]);
+            let server_public = PublicKey::from(&static_server);
+            let pool = pool();
+            let mut server = SnapTunServer::new(
+                static_server,
+                100,
+                Arc::new(TestAuthz),
+                pool.clone(),
+                PendingBudget::new(MAX_PENDING_BYTES),
+                Instant::now(),
+            )
+            .expect("the handshake limit is valid");
+            let mut client = client_tunn(server_public, SERVER_ADDR.parse().unwrap());
+
+            let bootstrap_raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
+            let Some(WgKind::HandshakeInit(init)) =
+                client.handle_outgoing_packet(Packet::copy_from(bootstrap_raw.as_slice()))
+            else {
+                panic!("expected handshake init")
+            };
+            let mut buf = init.into_bytes().to_vec();
+            let action = server.handle_incoming(Instant::now(), client_addr(), &mut buf);
+            let Ok(IncomingAction::Reply { len }) = action else {
+                panic!("expected a handshake response, got {action:?}");
+            };
+            buf.truncate(len);
+            Self {
+                server,
+                pool,
+                client,
+                response: buf,
+            }
+        }
+
+        /// Gives the handshake response to the client, and the messages of the
+        /// client to the server.
+        fn complete_handshake(&mut self) {
+            let response = Packet::copy_from(self.response.as_slice())
+                .try_into_wg()
+                .unwrap();
+            let mut client_to_server = Vec::new();
+            match self.client.handle_incoming_packet(response) {
+                TunnResult::Done => {}
+                TunnResult::WriteToNetwork(packet) => client_to_server.push(wire_bytes(packet)),
+                result => panic!("unexpected client handshake result: {result:?}"),
+            }
+            client_to_server.extend(self.client.get_queued_packets().map(wire_bytes));
+            assert!(!client_to_server.is_empty());
+
+            for message in client_to_server {
+                let mut buf = message;
+                let result = self
+                    .server
+                    .handle_incoming(Instant::now(), client_addr(), &mut buf);
+                assert!(matches!(
+                    result,
+                    Ok(IncomingAction::Forward { .. } | IncomingAction::Nothing)
+                ));
+            }
+        }
+
+        /// Lets the session of the tunnel expire. Returns the time after the expiry.
+        fn expire_session(&mut self) -> Instant {
+            let now = Instant::now() + REJECT_AFTER_TIME + Duration::from_secs(1);
+            self.server.update_timers(now);
+            now
+        }
+
+        /// Gives the one handshake initiation of the server to the client, the response of the
+        /// client to the server, and the keepalive of the server to the client.
+        fn answer_initiation(&mut self, now: Instant) {
+            let (to, init) = self
+                .server
+                .poll_transmit()
+                .expect("the server starts a handshake");
+            assert_eq!(to, client_addr());
+            let init = Packet::copy_from(&init[..]).try_into_wg().unwrap();
+            let TunnResult::WriteToNetwork(response) = self.client.handle_incoming_packet(init)
+            else {
+                panic!("expected a handshake response from the client")
+            };
+
+            let mut buf = wire_bytes(response);
+            let action = self.server.handle_incoming(now, client_addr(), &mut buf);
+            let Ok(IncomingAction::Reply { len }) = action else {
+                panic!("expected a keepalive, got {action:?}");
+            };
+            let keepalive = Packet::copy_from(&buf[..len]).try_into_wg().unwrap();
+            let _ = self.client.handle_incoming_packet(keepalive);
+        }
+
+        fn decrypt_at_client(&mut self, message: &[u8]) -> Vec<u8> {
+            let wg = Packet::copy_from(message).try_into_wg().unwrap();
+            let TunnResult::WriteToTunnel(plaintext) = self.client.handle_incoming_packet(wg)
+            else {
+                panic!("expected packet to be delivered to the client")
+            };
+            plaintext.to_vec()
+        }
+    }
+
+    fn client_addr() -> SocketAddr {
+        CLIENT_ADDR.parse().unwrap()
+    }
+
+    fn wire_bytes(message: WgKind) -> Vec<u8> {
+        match message {
+            WgKind::HandshakeInit(p) => p.into_bytes().to_vec(),
+            WgKind::HandshakeResp(p) => p.into_bytes().to_vec(),
+            WgKind::CookieReply(p) => p.into_bytes().to_vec(),
+            WgKind::Data(p) => p.into_bytes().to_vec(),
+        }
+    }
+
+    fn egress_meta(raw: &[u8]) -> ObservedPacketMeta {
+        ObservedPacketMeta {
+            src_ia: "1-ff00:0:111".parse().unwrap(),
+            dst_ia: "1-ff00:0:110".parse().unwrap(),
+            packet_len: raw.len(),
+            direction: ObservedPacketDirection::Egress,
+        }
+    }
+
     #[test]
     fn outbound_packet_meta_extracts_src_and_dst_ia() {
         let raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
-        let packet = Packet::copy_from(raw.as_slice());
 
         let metadata =
-            TestTunnelGateway::outbound_packet_meta(&packet).expect("expected packet metadata");
+            TestTunnelGateway::outbound_packet_meta(&raw).expect("expected packet metadata");
 
         assert_eq!(metadata.src_ia, "1-ff00:0:110".parse().unwrap());
         assert_eq!(metadata.dst_ia, "1-ff00:0:111".parse().unwrap());
@@ -634,321 +777,204 @@ mod tests {
 
     #[test]
     fn outbound_packet_meta_returns_none_for_malformed_packet() {
-        let packet = Packet::copy_from(&b"not a scion packet"[..]);
-
-        assert!(TestTunnelGateway::outbound_packet_meta(&packet).is_none());
+        assert!(TestTunnelGateway::outbound_packet_meta(b"not a scion packet").is_none());
     }
 
     #[test]
     fn handle_outgoing_packet_observes_successful_encapsulation() {
         let observer = RecordingObserver::default();
-        let client_addr: SocketAddr = "192.168.1.1:1234".parse().unwrap();
-        let server_addr: SocketAddr = "10.0.0.1:5001".parse().unwrap();
-        let static_client = x25519::StaticSecret::from([0u8; 32]);
-        let static_server = x25519::StaticSecret::from([2u8; 32]);
-        let static_server_public = x25519::PublicKey::from(&static_server);
-        let rate_limiter = Arc::new(RateLimiter::new(&static_server_public, 100));
-        let mut server =
-            SnapTunServer::new(static_server, rate_limiter.clone(), Arc::new(TestAuthz));
-        let mut send_to_network = VecDeque::<WgKind>::new();
-
-        let bootstrap_raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
-        let mut client = Tunn::new(
-            static_client,
-            static_server_public,
-            None,
-            None,
-            0,
-            rate_limiter,
-            server_addr,
-        );
-
-        let Some(WgKind::HandshakeInit(hs_init)) =
-            client.handle_outgoing_packet(Packet::copy_from(bootstrap_raw.as_slice()))
-        else {
-            panic!("expected handshake init")
-        };
-
-        server.handle_incoming_packet(hs_init.into_bytes(), client_addr, &mut send_to_network);
-        dispatch_one(&mut client, &mut send_to_network);
-
-        let Some(WgKind::Data(client_data)) = client.get_queued_packets().next() else {
-            panic!("expected packet to be queued");
-        };
-        let TunnResult::WriteToTunnel(_) = server.handle_incoming_packet(
-            client_data.into_bytes(),
-            client_addr,
-            &mut send_to_network,
-        ) else {
-            panic!("expected packet to be processed")
-        };
+        let metrics = test_metrics();
+        let mut setup = Setup::new();
+        setup.complete_handshake();
 
         let outbound_raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
-        let expected_len = outbound_raw.len();
-        let metrics = test_metrics();
-        let outbound_wg = TestTunnelGateway::handle_outgoing_packet(
+        let packet =
+            PacketBuf::copy_with_room(&setup.pool, HEADROOM, &outbound_raw, TAILROOM).unwrap();
+        TestTunnelGateway::handle_outgoing_packet(
             &observer,
             &metrics,
-            &mut server,
-            Packet::copy_from(outbound_raw.as_slice()),
-            client_addr,
-        )
-        .expect("expected packet to be encapsulated");
+            &mut setup.server,
+            Instant::now(),
+            packet,
+            client_addr(),
+        );
+        let (to, message) = setup
+            .server
+            .poll_transmit()
+            .expect("the server gives out the data message");
 
-        let TunnResult::WriteToTunnel(plaintext) = client.handle_incoming_packet(outbound_wg)
-        else {
-            panic!("expected packet to be delivered back to client")
-        };
-        assert_eq!(&plaintext[..], outbound_raw.as_slice());
-
-        let observations = observer.observed.lock().unwrap();
+        assert_eq!(to, client_addr());
+        assert_eq!(setup.decrypt_at_client(&message), outbound_raw);
         assert_eq!(
-            observations.as_slice(),
-            &[ObservedPacketMeta {
-                src_ia: "1-ff00:0:111".parse().unwrap(),
-                dst_ia: "1-ff00:0:110".parse().unwrap(),
-                packet_len: expected_len,
-                direction: ObservedPacketDirection::Egress,
-            }]
+            observer.observed.lock().unwrap().as_slice(),
+            &[egress_meta(&outbound_raw)]
         );
         assert_eq!(metrics.to_endhost.packets.get(), 1);
-        assert_eq!(metrics.to_endhost.bytes.get(), expected_len as u64);
-        assert_eq!(
-            metrics
-                .dropped_packets
-                .to_endhost_no_authorized_tunnel
-                .get(),
-            0
-        );
+        assert_eq!(metrics.to_endhost.bytes.get(), outbound_raw.len() as u64);
+        assert_eq!(metrics.dropped_packets.to_endhost_no_tunnel.get(), 0);
     }
 
     #[test]
     fn handle_outgoing_packet_skips_observation_without_active_tunnel() {
         let observer = RecordingObserver::default();
-        let client_addr: SocketAddr = "192.168.1.1:1234".parse().unwrap();
-        let static_server = x25519::StaticSecret::from([2u8; 32]);
-        let static_server_public = x25519::PublicKey::from(&static_server);
-        let rate_limiter = Arc::new(RateLimiter::new(&static_server_public, 100));
-        let mut server = SnapTunServer::new(static_server, rate_limiter, Arc::new(TestAuthz));
-        let raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
-        let packet = Packet::copy_from(raw.as_slice());
         let metrics = test_metrics();
+        let pool = pool();
+        let mut server = SnapTunServer::new(
+            StaticSecret::from([2u8; 32]),
+            100,
+            Arc::new(TestAuthz),
+            pool.clone(),
+            PendingBudget::new(MAX_PENDING_BYTES),
+            Instant::now(),
+        )
+        .expect("the handshake limit is valid");
+        let raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
+        let packet = PacketBuf::copy_with_room(&pool, HEADROOM, &raw, TAILROOM).unwrap();
 
-        assert!(
-            TestTunnelGateway::handle_outgoing_packet(
-                &observer,
-                &metrics,
-                &mut server,
-                packet,
-                client_addr,
-            )
-            .is_none()
+        TestTunnelGateway::handle_outgoing_packet(
+            &observer,
+            &metrics,
+            &mut server,
+            Instant::now(),
+            packet,
+            client_addr(),
         );
+        assert!(server.poll_transmit().is_none());
         assert!(observer.observed.lock().unwrap().is_empty());
         assert_eq!(metrics.to_endhost.packets.get(), 0);
-        assert_eq!(
-            metrics
-                .dropped_packets
-                .to_endhost_no_authorized_tunnel
-                .get(),
-            1
-        );
+        assert_eq!(metrics.dropped_packets.to_endhost_no_tunnel.get(), 1);
     }
 
-    #[test]
-    fn incoming_processing_can_flush_previously_queued_outbound_data() {
-        let client_addr: SocketAddr = "192.168.1.1:1234".parse().unwrap();
-        let server_addr: SocketAddr = "10.0.0.1:5001".parse().unwrap();
-        let static_client = x25519::StaticSecret::from([0u8; 32]);
-        let static_server = x25519::StaticSecret::from([2u8; 32]);
-        let static_server_public = x25519::PublicKey::from(&static_server);
-        let rate_limiter = Arc::new(RateLimiter::new(&static_server_public, 100));
-        let mut server =
-            SnapTunServer::new(static_server, rate_limiter.clone(), Arc::new(TestAuthz));
-        let mut send_to_network = VecDeque::<WgKind>::new();
-
-        let bootstrap_raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
-        let outbound_raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
-        let mut client = Tunn::new(
-            static_client,
-            static_server_public,
-            None,
-            None,
-            0,
-            rate_limiter,
-            server_addr,
-        );
-
-        let Some(WgKind::HandshakeInit(hs_init)) =
-            client.handle_outgoing_packet(Packet::copy_from(bootstrap_raw.as_slice()))
-        else {
-            panic!("expected handshake init")
-        };
-
-        let HandleIncomingPacketResult::Result {
-            result: TunnResult::Done,
-        } = server.handle_incoming_packet_with_session(
-            hs_init.into_bytes(),
-            client_addr,
-            &mut send_to_network,
-        )
-        else {
-            panic!("expected handshake init to return Done")
-        };
-        assert!(matches!(
-            send_to_network.front(),
-            Some(WgKind::HandshakeResp(_))
-        ));
-
-        let queued_outgoing = server
-            .handle_outgoing_packet_with_session(
-                Packet::copy_from(outbound_raw.as_slice()),
-                client_addr,
-            )
-            .expect("expected authorized outgoing packet");
-        assert_eq!(queued_outgoing.session_data.as_ref(), &());
-        assert!(!matches!(
-            queued_outgoing.network_packet,
-            Some(WgKind::Data(_))
-        ));
-
-        let handshake_response = send_to_network
-            .pop_front()
-            .expect("expected handshake response");
-        let mut client_to_server = VecDeque::new();
-        match client.handle_incoming_packet(handshake_response) {
-            TunnResult::Done => {}
-            TunnResult::WriteToNetwork(packet) => client_to_server.push_back(packet),
-            result => panic!("unexpected client handshake result: {result:?}"),
-        }
-        client_to_server.extend(client.get_queued_packets());
-        assert!(!client_to_server.is_empty());
-
-        for packet in client_to_server {
-            let result = server.handle_incoming_packet_with_session(
-                TestTunnelGateway::wg_kind_to_bytes(packet),
-                client_addr,
-                &mut send_to_network,
-            );
-            assert!(matches!(
-                result,
-                HandleIncomingPacketResult::Forwarded { .. }
-                    | HandleIncomingPacketResult::Result {
-                        result: TunnResult::Done
-                    }
-            ));
-        }
-
-        assert!(
-            send_to_network
-                .iter()
-                .any(|packet| matches!(packet, WgKind::Data(_))),
-            "expected queued outbound data to be flushed during incoming processing"
-        );
-    }
-
+    /// After the session expired, a payload for the tunnel is observed when the gateway hands it
+    /// over, and it goes out when a new session stands.
     #[test]
     fn handle_outgoing_packet_observes_payload_before_queued_delivery() {
         let observer = RecordingObserver::default();
-        let client_addr: SocketAddr = "192.168.1.1:1234".parse().unwrap();
-        let server_addr: SocketAddr = "10.0.0.1:5001".parse().unwrap();
-        let static_client = x25519::StaticSecret::from([0u8; 32]);
-        let static_server = x25519::StaticSecret::from([2u8; 32]);
-        let static_server_public = x25519::PublicKey::from(&static_server);
-        let rate_limiter = Arc::new(RateLimiter::new(&static_server_public, 100));
-        let mut server =
-            SnapTunServer::new(static_server, rate_limiter.clone(), Arc::new(TestAuthz));
-        let mut send_to_network = VecDeque::<WgKind>::new();
+        let metrics = test_metrics();
+        let mut setup = Setup::new();
+        setup.complete_handshake();
+        let now = setup.expire_session();
 
-        let bootstrap_raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
         let outbound_raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
-        let mut client = Tunn::new(
-            static_client,
-            static_server_public,
-            None,
-            None,
-            0,
-            rate_limiter,
-            server_addr,
-        );
-
-        let Some(WgKind::HandshakeInit(hs_init)) =
-            client.handle_outgoing_packet(Packet::copy_from(bootstrap_raw.as_slice()))
-        else {
-            panic!("expected handshake init")
-        };
-
-        let HandleIncomingPacketResult::Result {
-            result: TunnResult::Done,
-        } = server.handle_incoming_packet_with_session(
-            hs_init.into_bytes(),
-            client_addr,
-            &mut send_to_network,
-        )
-        else {
-            panic!("expected handshake init to return Done")
-        };
-
-        let _outbound_wg = TestTunnelGateway::handle_outgoing_packet(
+        let packet =
+            PacketBuf::copy_with_room(&setup.pool, HEADROOM, &outbound_raw, TAILROOM).unwrap();
+        TestTunnelGateway::handle_outgoing_packet(
             &observer,
-            &test_metrics(),
-            &mut server,
-            Packet::copy_from(outbound_raw.as_slice()),
-            client_addr,
+            &metrics,
+            &mut setup.server,
+            now,
+            packet,
+            client_addr(),
+        );
+        assert_eq!(
+            observer.observed.lock().unwrap().as_slice(),
+            &[egress_meta(&outbound_raw)]
         );
 
-        {
-            let observations = observer.observed.lock().unwrap();
-            assert_eq!(
-                observations.as_slice(),
-                &[ObservedPacketMeta {
-                    src_ia: "1-ff00:0:111".parse().unwrap(),
-                    dst_ia: "1-ff00:0:110".parse().unwrap(),
-                    packet_len: outbound_raw.len(),
-                    direction: ObservedPacketDirection::Egress,
-                }]
-            );
-        }
+        setup.answer_initiation(now);
 
+        let (to, kept) = setup
+            .server
+            .poll_transmit()
+            .expect("expected the kept payload to go out with the session");
+        assert_eq!(to, client_addr());
+        assert_eq!(setup.decrypt_at_client(&kept), outbound_raw);
         assert_eq!(
             observer.observed.lock().unwrap().len(),
             1,
-            "expected enqueue-time observation before any queued delivery"
+            "the delivery of a kept payload is not observed again"
         );
-
-        let handshake_response = send_to_network
-            .pop_front()
-            .expect("expected handshake response");
-        let mut client_to_server = VecDeque::new();
-        match client.handle_incoming_packet(handshake_response) {
-            TunnResult::Done => {}
-            TunnResult::WriteToNetwork(packet) => client_to_server.push_back(packet),
-            result => panic!("unexpected client handshake result: {result:?}"),
-        }
-        client_to_server.extend(client.get_queued_packets());
-        assert!(!client_to_server.is_empty());
-
-        for packet in client_to_server {
-            let _ = server.handle_incoming_packet_with_session(
-                TestTunnelGateway::wg_kind_to_bytes(packet),
-                client_addr,
-                &mut send_to_network,
-            );
-            while send_to_network.pop_front().is_some() {}
-        }
-
-        assert_eq!(observer.observed.lock().unwrap().len(), 1);
+        assert_eq!(metrics.to_endhost.packets.get(), 1);
     }
 
-    fn test_metrics() -> TunnelGatewayMetrics {
-        let registry = MetricsRegistry::new();
-        TunnelGatewayMetrics::new(&registry, &DataPlaneMetrics::new(&registry))
+    /// A tunnel that waits for a handshake keeps a limited number of packets. The gateway counts
+    /// a packet that the tunnel drops because its queue is full.
+    #[test]
+    fn handle_outgoing_packet_counts_a_packet_that_the_tunnel_queue_drops() {
+        let observer = RecordingObserver::default();
+        let metrics = test_metrics();
+        let mut setup = Setup::new();
+        setup.complete_handshake();
+        let now = setup.expire_session();
+        let outbound_raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
+
+        for _ in 0..MAX_PENDING_PAYLOADS {
+            let packet =
+                PacketBuf::copy_with_room(&setup.pool, HEADROOM, &outbound_raw, TAILROOM).unwrap();
+            TestTunnelGateway::handle_outgoing_packet(
+                &observer,
+                &metrics,
+                &mut setup.server,
+                now,
+                packet,
+                client_addr(),
+            );
+        }
+        let (_, init) = setup
+            .server
+            .poll_transmit()
+            .expect("the server starts a handshake");
+        assert_eq!(init.len(), 148, "expected a handshake initiation");
+        assert!(setup.server.poll_transmit().is_none());
+
+        let packet =
+            PacketBuf::copy_with_room(&setup.pool, HEADROOM, &outbound_raw, TAILROOM).unwrap();
+        TestTunnelGateway::handle_outgoing_packet(
+            &observer,
+            &metrics,
+            &mut setup.server,
+            now,
+            packet,
+            client_addr(),
+        );
+        assert!(setup.server.poll_transmit().is_none());
+
+        assert_eq!(
+            metrics.to_endhost.packets.get(),
+            MAX_PENDING_PAYLOADS as u64
+        );
+        assert_eq!(
+            metrics.dropped_packets.to_endhost_tunnel_queue_full.get(),
+            1
+        );
+        assert_eq!(
+            observer.observed.lock().unwrap().len(),
+            MAX_PENDING_PAYLOADS
+        );
+    }
+
+    /// Before the client confirms a session, the tunnel keeps no packet. The gateway counts the
+    /// dropped packet and does not observe it.
+    #[test]
+    fn handle_outgoing_packet_counts_a_packet_for_an_unconfirmed_tunnel() {
+        let observer = RecordingObserver::default();
+        let metrics = test_metrics();
+        let mut setup = Setup::new();
+        let outbound_raw = test_packet_bytes("1-ff00:0:111", "1-ff00:0:110");
+        let packet =
+            PacketBuf::copy_with_room(&setup.pool, HEADROOM, &outbound_raw, TAILROOM).unwrap();
+
+        TestTunnelGateway::handle_outgoing_packet(
+            &observer,
+            &metrics,
+            &mut setup.server,
+            Instant::now(),
+            packet,
+            client_addr(),
+        );
+        assert!(setup.server.poll_transmit().is_none());
+        assert!(observer.observed.lock().unwrap().is_empty());
+        assert_eq!(metrics.to_endhost.packets.get(), 0);
+        assert_eq!(
+            metrics.dropped_packets.to_endhost_tunnel_unconfirmed.get(),
+            1
+        );
     }
 
     /// A tunnel gateway that runs on a local socket until the test cancels it.
     struct RunningGateway {
         addr: SocketAddr,
-        static_public: x25519::PublicKey,
+        static_public: PublicKey,
         metrics: TunnelGatewayMetrics,
         dispatcher: TunnelGatewayDispatcher,
         cancel: CancellationToken,
@@ -960,8 +986,8 @@ mod tests {
             let (dispatcher, dispatcher_rx) = TunnelGatewayDispatcher::new(metrics.dispatcher());
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = socket.local_addr().unwrap();
-            let static_secret = x25519::StaticSecret::from([2u8; 32]);
-            let static_public = x25519::PublicKey::from(&static_secret);
+            let static_secret = StaticSecret::from([2u8; 32]);
+            let static_public = PublicKey::from(&static_secret);
             let gateway: TestTunnelGateway = TunnelGateway::new(
                 socket,
                 static_secret,
@@ -1004,16 +1030,7 @@ mod tests {
     async fn gateway_counts_the_tunnel_of_an_endhost() {
         let gateway = RunningGateway::start().await;
         let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let rate_limiter = Arc::new(RateLimiter::new(&gateway.static_public, 100));
-        let mut client = Tunn::new(
-            x25519::StaticSecret::from([0u8; 32]),
-            gateway.static_public,
-            None,
-            None,
-            0,
-            rate_limiter,
-            gateway.addr,
-        );
+        let mut client = client_tunn(gateway.static_public, gateway.addr);
         let raw = test_packet_bytes("1-ff00:0:110", "1-ff00:0:111");
 
         let Some(WgKind::HandshakeInit(hs_init)) =
@@ -1040,16 +1057,7 @@ mod tests {
     async fn gateway_answers_a_packet_with_a_wrong_source_address_with_an_scmp_error() {
         let gateway = RunningGateway::start().await;
         let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let rate_limiter = Arc::new(RateLimiter::new(&gateway.static_public, 100));
-        let mut client = Tunn::new(
-            x25519::StaticSecret::from([0u8; 32]),
-            gateway.static_public,
-            None,
-            None,
-            0,
-            rate_limiter,
-            gateway.addr,
-        );
+        let mut client = client_tunn(gateway.static_public, gateway.addr);
         // The client sends from 127.0.0.1, so the source address 127.0.0.3 is wrong.
         let ia: ProtoIsdAsn = "1-ff00:0:110".parse().unwrap();
         let packet = ScionRawPacket::new(
@@ -1081,7 +1089,7 @@ mod tests {
         to_gateway.extend(client.get_queued_packets());
         for packet in to_gateway {
             client_socket
-                .send_to(&TestTunnelGateway::wg_kind_to_bytes(packet), gateway.addr)
+                .send_to(&wire_bytes(packet), gateway.addr)
                 .await
                 .unwrap();
         }
@@ -1148,12 +1156,7 @@ mod tests {
         gateway.dispatcher.try_dispatch(view);
 
         wait_until("the gateway drops the packet", || {
-            gateway
-                .metrics
-                .dropped_packets
-                .to_endhost_no_authorized_tunnel
-                .get()
-                == 1
+            gateway.metrics.dropped_packets.to_endhost_no_tunnel.get() == 1
         })
         .await;
         assert_eq!(gateway.metrics.to_endhost.packets.get(), 0);
@@ -1183,12 +1186,5 @@ mod tests {
             &receiver.outbound_queue,
         );
         assert_eq!(metrics.dispatch_queue_size.get(), 1);
-    }
-
-    fn dispatch_one(tunn: &mut Tunn, packets: &mut VecDeque<WgKind>) -> TunnResult {
-        if let Some(packet) = packets.pop_front() {
-            return tunn.handle_incoming_packet(packet);
-        }
-        TunnResult::Done
     }
 }

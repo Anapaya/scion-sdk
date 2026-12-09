@@ -30,9 +30,9 @@ pub struct TunnelGatewayMetrics {
     /// creates.
     ///
     /// The gateway counts a packet when a tunnel accepts it, before the gateway sends it on the
-    /// tunnel socket. The tunnel can still drop the packet, for example when the packet waits for
-    /// a handshake and the queue of the tunnel is full. The batch sender or the socket can
-    /// still drop the datagram, and `dropped_datagrams` counts that drop.
+    /// tunnel socket. A tunnel that waits for a handshake keeps the packet and sends it later. The
+    /// tunnel can still lose such a packet, for example when the tunnel expires. The batch sender
+    /// or the socket can still drop the datagram, and `dropped_datagrams` counts that drop.
     pub to_endhost: TrafficCounters,
     /// Current number of tunnels. The gateway keeps one tunnel for each remote socket address,
     /// so one endhost can have more than one tunnel. A tunnel stays until it expires, also after
@@ -100,8 +100,18 @@ pub struct TunnelGatewayPacketDropMetrics {
     pub to_endhost_queue_closed: IntCounter,
     /// Packets to an endhost that are too large for a datagram of the tunnel after encryption.
     pub to_endhost_too_large: IntCounter,
-    /// Packets to an endhost that has no tunnel, or whose tunnel is no longer authorized.
-    pub to_endhost_no_authorized_tunnel: IntCounter,
+    /// Packets to an endhost that has no tunnel.
+    pub to_endhost_no_tunnel: IntCounter,
+    /// Packets to an endhost whose identity is no longer authorized. The tunnel of the endhost
+    /// can still exist.
+    pub to_endhost_unauthorized: IntCounter,
+    /// Packets to an endhost whose tunnel waits for a handshake and has no room for the packet.
+    /// The tunnel already keeps the maximum number of packets, or all tunnels together already
+    /// keep the maximum number of bytes.
+    pub to_endhost_tunnel_queue_full: IntCounter,
+    /// Packets to an endhost that did not confirm a session of its tunnel yet. Such a tunnel
+    /// keeps no packet.
+    pub to_endhost_tunnel_unconfirmed: IntCounter,
 }
 
 impl TunnelGatewayPacketDropMetrics {
@@ -117,7 +127,10 @@ impl TunnelGatewayPacketDropMetrics {
             to_endhost_queue_full: to_endhost("queue_full"),
             to_endhost_queue_closed: to_endhost("queue_closed"),
             to_endhost_too_large: to_endhost("too_large"),
-            to_endhost_no_authorized_tunnel: to_endhost("no_authorized_tunnel"),
+            to_endhost_no_tunnel: to_endhost("no_tunnel"),
+            to_endhost_unauthorized: to_endhost("unauthorized"),
+            to_endhost_tunnel_queue_full: to_endhost("tunnel_queue_full"),
+            to_endhost_tunnel_unconfirmed: to_endhost("tunnel_unconfirmed"),
         }
     }
 }
@@ -135,6 +148,9 @@ pub struct TunnelGatewayDatagramDropMetrics {
     /// Datagrams from a peer whose identity is not authorized, for example an endhost whose
     /// authorization ended.
     pub to_scion_router_unauthorized: IntCounter,
+    /// Handshakes with a valid cookie that the rate limiter dropped. The SNAP is under load, and
+    /// the source of the handshake sent too many handshakes with a valid cookie in one second.
+    pub to_scion_router_rate_limited: IntCounter,
     /// Datagrams that the SNAP dropped because of an internal error. This does not occur in
     /// normal operation.
     pub to_scion_router_internal_error: IntCounter,
@@ -170,6 +186,7 @@ impl TunnelGatewayDatagramDropMetrics {
         TunnelGatewayDatagramDropMetrics {
             to_scion_router_wireguard_error: to_scion_router("wireguard_error"),
             to_scion_router_unauthorized: to_scion_router("unauthorized"),
+            to_scion_router_rate_limited: to_scion_router("rate_limited"),
             to_scion_router_internal_error: to_scion_router("internal_error"),
             to_endhost_sender_full: to_endhost("sender_full"),
             to_endhost_too_large: to_endhost("too_large"),

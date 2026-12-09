@@ -6068,6 +6068,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "utoipa",
+ "wgx-proto",
  "x25519-dalek",
 ]
 
@@ -6105,6 +6106,7 @@ dependencies = [
  "rcgen",
  "reqwest-connect-rpc",
  "rustls",
+ "scion-sdk-buffer-pool",
  "scion-sdk-utils",
  "sciparse",
  "socket2",
@@ -6114,7 +6116,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "wgx-proto",
  "windows-sys 0.61.2",
+ "x25519-dalek",
  "x509-cert",
  "zerocopy",
 ]

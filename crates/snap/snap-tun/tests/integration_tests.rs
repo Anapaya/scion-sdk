@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ana_gotatun::{noise::rate_limiter::RateLimiter, x25519};
+use ana_gotatun::x25519;
 use common::{
     mocks::{MockAuthorization, MockControlPlaneClient},
     server_harness::ServerHarness,
@@ -31,7 +31,7 @@ use common::{
 };
 use snap_tun::{
     client::{SnapTunEndpoint, SnapTunnel},
-    server::SnapTunServer,
+    server::{PendingBudget, SnapTunServer},
 };
 
 #[tokio::test]
@@ -176,8 +176,15 @@ async fn test_handshake_timeout_unregistered_identity() {
     // Intentionally NOT calling: mock_authz.authorize_for_duration(...)
 
     // Create and start server harness
-    let rate_limiter = Arc::new(RateLimiter::new(&server_static_identity, 100));
-    let server = SnapTunServer::new(server_static_secret, rate_limiter, mock_authz);
+    let server = SnapTunServer::new(
+        server_static_secret,
+        100,
+        mock_authz,
+        common::test_helpers::server_pool(),
+        PendingBudget::new(usize::MAX),
+        Instant::now(),
+    )
+    .expect("the handshake limit is valid");
 
     let server_harness = Arc::new(
         ServerHarness::new(server, "127.0.0.1:0".parse().unwrap())
@@ -399,6 +406,17 @@ async fn test_duplicate_packets_do_not_drop_other_packets() {
         )
         .await
         .expect("Failed to connect tunnel");
+
+    // A first packet of the client confirms the session at the server. Without
+    // it, the server keeps at most `MAX_PENDING_PAYLOADS` of the packets below.
+    tunnel
+        .send(&build_test_scion_packet(b"confirm"))
+        .await
+        .expect("Failed to send packet");
+    env.server_harness
+        .recv_from_tunnel(Duration::from_secs(2))
+        .await
+        .expect("Failed to receive packet from tunnel");
 
     env.server_harness.set_duplicate_data_packets(true);
     let mut sent = Vec::with_capacity(PACKET_COUNT);

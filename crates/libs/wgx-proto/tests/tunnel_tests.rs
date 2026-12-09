@@ -453,6 +453,30 @@ fn a_responder_waits_for_the_initiator_before_it_starts_a_handshake() {
 }
 
 #[test]
+fn the_time_since_the_last_response_starts_again_with_each_answer() {
+    let now = Instant::now();
+    let mut pair = Pair::new(now, None);
+    assert_eq!(pair.responder.time_since_last_response(now), None);
+
+    let init = pair.start_handshake(now);
+    respond_to(&mut pair, now, &init);
+    let later = now + REKEY_TIMEOUT;
+    assert_eq!(
+        pair.responder.time_since_last_response(later),
+        Some(REKEY_TIMEOUT)
+    );
+
+    // The initiator gets no response, so it repeats its initiation.
+    let init = pair.timer_initiation(later, true);
+    respond_to(&mut pair, later, &init);
+    assert_eq!(
+        pair.responder.time_since_last_response(later),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(pair.initiator.time_since_last_response(later), None);
+}
+
+#[test]
 fn update_timers_starts_a_handshake_for_a_payload_that_waits_after_an_answer() {
     let now = Instant::now();
     let mut pair = Pair::new(now, None);
