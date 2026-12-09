@@ -83,17 +83,10 @@ impl Dispatcher for TunnelGatewayDispatcher {
             return;
         }
 
-        let classification = match packet.try_classify() {
-            Ok(c) => c,
-            Err(e) => {
-                self.metrics.invalid_destination.inc();
-                tracing::debug!(error=%e, "Failed to classify packet");
-                return;
-            }
-        };
-
-        let sock_addr = match classification
-            .dst_socket_addr()
+        // Skip the extension headers to find the port, so that packets with Hop-by-Hop or
+        // End-to-End options also reach the endhost.
+        let sock_addr = match packet
+            .upper_layer_dst_socket_addr()
             .and_then(|a| a.socket_addr())
         {
             Some(addr) => addr,
@@ -126,7 +119,13 @@ pub struct TunnelGatewayDispatcherReceiver {
 mod tests {
     use scion_sdk_observability::metrics::registry::MetricsRegistry;
     use sciparse::{
-        core::encode::WireEncode, dataplane_path::model::DpPath, packet::model::ScionUdpPacket,
+        core::encode::WireEncode,
+        dataplane_path::model::DpPath,
+        packet::{
+            model::{ScionRawPacket, ScionUdpPacket},
+            view::Raw,
+        },
+        payload::ProtocolNumber,
     };
 
     use super::*;
@@ -203,5 +202,44 @@ mod tests {
         assert_eq!(packet.headroom(), HEADROOM);
         assert_eq!(packet.tailroom(), TAILROOM);
         assert_eq!(metrics.too_large.get(), 0);
+    }
+
+    /// A packet with an End-to-End Options header is delivered unchanged to the port of the UDP
+    /// datagram behind the header.
+    #[test]
+    fn packet_with_end_to_end_header_is_queued() {
+        let (dispatcher, mut receiver, metrics) = dispatcher();
+        let udp = ScionUdpPacket::new(
+            "[1-ff00:0:110,10.0.0.1]:1234".parse().unwrap(),
+            "[1-ff00:0:111,10.0.0.2]:1235".parse().unwrap(),
+            DpPath::Empty,
+            b"data".to_vec(),
+        )
+        .try_encode_to_vec()
+        .unwrap();
+        let (udp_view, _) = ScionPacketView::<Raw>::try_from_slice(&udp).unwrap();
+        // NextHdr UDP, ExtLen 1: an 8-byte End-to-End Options header.
+        let mut payload = vec![u8::from(ProtocolNumber::Udp), 1, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(udp_view.payload());
+        let raw = ScionRawPacket::new(
+            "1-ff00:0:110,10.0.0.1".parse().unwrap(),
+            "1-ff00:0:111,10.0.0.2".parse().unwrap(),
+            DpPath::Empty,
+            ProtocolNumber::E2e,
+            payload,
+        )
+        .try_encode_to_vec()
+        .unwrap();
+        let (view, _) = ScionPacketView::try_from_slice(&raw).unwrap();
+
+        dispatcher.try_dispatch(view);
+
+        let (addr, packet) = receiver
+            .outbound_queue
+            .try_recv()
+            .expect("expected the packet to be queued");
+        assert_eq!(addr, "10.0.0.2:1235".parse().unwrap());
+        assert_eq!(&packet[..], raw.as_slice());
+        assert_eq!(metrics.invalid_destination.get(), 0);
     }
 }
