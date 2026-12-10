@@ -20,11 +20,11 @@ use axum::{
     body::Body,
     error_handling::HandleErrorLayer,
     extract::State,
-    http::{Request, Response, StatusCode},
+    http::{Request, StatusCode, header::CONTENT_TYPE},
     response::IntoResponse,
     routing::get,
 };
-use prometheus::{Encoder, IntCounterVec, TextEncoder};
+use prometheus::{Encoder, IntCounterVec, TEXT_FORMAT, TextEncoder};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower::{
@@ -108,7 +108,7 @@ async fn metrics_endpoint(
     let mut buffer = Vec::with_capacity(mf.len() * 20);
     encoder.encode(&mf, &mut buffer).expect("never fails");
 
-    Response::new(Body::from(buffer))
+    ([(CONTENT_TYPE, TEXT_FORMAT)], buffer)
 }
 
 async fn map_box_error_to_response(err: BoxError) -> (StatusCode, String) {
@@ -127,5 +127,24 @@ async fn map_box_error_to_response(err: BoxError) -> (StatusCode, String) {
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Unexpected error: {err}"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_response_has_text_content_type() {
+        let registry = MetricsRegistry::new();
+        let metrics = PrometheusHttpEndpointMetrics::new(&registry);
+        let response = metrics_endpoint(State((registry, metrics)), Request::new(Body::empty()))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], TEXT_FORMAT);
     }
 }
