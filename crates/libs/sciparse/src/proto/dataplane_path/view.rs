@@ -259,7 +259,7 @@ pub trait ScionDpPathViewExt {
             ScionDpPathViewRef::Standard(_) => PathType::Scion,
             ScionDpPathViewRef::OneHop(_) => PathType::OneHop,
             ScionDpPathViewRef::Empty => PathType::Empty,
-            ScionDpPathViewRef::Unsupported { path_type, .. } => PathType::Other(path_type.into()),
+            ScionDpPathViewRef::Unsupported { path_type, .. } => path_type,
         }
     }
 

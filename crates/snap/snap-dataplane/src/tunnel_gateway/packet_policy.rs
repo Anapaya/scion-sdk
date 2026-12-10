@@ -33,7 +33,8 @@ use thiserror::Error;
 /// The policies that are currently enforced are:
 /// - The packet (SCION common header, address header, data plane path) can be parsed correctly.
 /// - The SCION source address is an IP address that matches `expected_ip`.
-/// - The data plane path is a standard or empty path.
+/// - The data plane path is a standard, Hummingbird or empty path. The SNAP forwards a Hummingbird
+///   path unchanged; the border routers of the AS verify its reservations.
 pub fn inbound_datagram_check<'a>(
     datagram: &'a [u8],
     expected_ip: IpAddr,
@@ -52,9 +53,9 @@ pub fn inbound_datagram_check<'a>(
         return Err(PacketPolicyError::InvalidSourceAddress(view));
     }
 
-    // Only standard and empty paths are supported.
+    // Only standard, Hummingbird and empty paths are supported.
     match view.header().path_type() {
-        PathType::Scion | PathType::Empty => {}
+        PathType::Scion | PathType::Empty | PathType::Hummingbird => {}
         pt => return Err(PacketPolicyError::InvalidPathType(view, pt)),
     }
 
@@ -107,6 +108,14 @@ mod tests {
         DpPath::Standard(StandardPath::arbitrary_value(0))
     }
 
+    /// A path of the given type with 32 zero bytes of data, which is also a valid one-hop path.
+    fn opaque_path(path_type: PathType) -> DpPath {
+        DpPath::Unsupported {
+            path_type,
+            data: vec![0; 12 + 8 + 12],
+        }
+    }
+
     fn example_source_addrs() -> Vec<ScionAddr> {
         let ia = IsdAsn::new(Isd(1), Asn::new(0xff00_0000_0110));
         vec![
@@ -142,6 +151,38 @@ mod tests {
         let res = inbound_datagram_check(&packet, source_addrs[0].ip().unwrap());
         assert!(res.is_ok());
         assert_eq!(&packet[..], res.unwrap().as_slice());
+    }
+
+    #[test]
+    fn inbound_datagram_hummingbird_path_accepted() {
+        let source_addrs = example_source_addrs();
+
+        let packet = get_valid_packet(source_addrs[0], opaque_path(PathType::Hummingbird));
+
+        let res = inbound_datagram_check(&packet, source_addrs[0].ip().unwrap());
+        let view = res.expect("Hummingbird path should be accepted");
+        assert_eq!(view.header().path_type(), PathType::Hummingbird);
+        assert_eq!(&packet[..], view.as_slice());
+    }
+
+    #[test]
+    fn inbound_datagram_other_path_types_rejected() {
+        let source_addrs = example_source_addrs();
+
+        for path_type in [
+            PathType::OneHop,
+            PathType::Epic,
+            PathType::Colibri,
+            PathType::Other(6),
+        ] {
+            let packet = get_valid_packet(source_addrs[0], opaque_path(path_type));
+
+            let res = inbound_datagram_check(&packet, source_addrs[0].ip().unwrap());
+            assert!(
+                matches!(res, Err(PacketPolicyError::InvalidPathType(_, pt)) if pt == path_type),
+                "path type {path_type:?} should be rejected"
+            );
+        }
     }
 
     #[test]

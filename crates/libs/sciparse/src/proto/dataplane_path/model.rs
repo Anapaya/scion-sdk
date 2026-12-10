@@ -103,7 +103,7 @@ impl DpPath {
             DpPath::Standard(_) => PathType::Scion,
             DpPath::OneHop(_) => PathType::OneHop,
             DpPath::Empty => PathType::Empty,
-            DpPath::Unsupported { path_type, .. } => PathType::Other((*path_type).into()),
+            DpPath::Unsupported { path_type, .. } => *path_type,
         }
     }
 
@@ -277,7 +277,10 @@ pub mod ptest {
                         // Should not be a compatible path type
                         let path_type = match path_type {
                             PathType::Scion|PathType::OneHop|PathType::Empty => {PathType::Other(123)}
-                            PathType::Epic | PathType::Colibri | PathType::Other(_) => path_type,
+                            PathType::Epic
+                            | PathType::Colibri
+                            | PathType::Hummingbird
+                            | PathType::Other(_) => path_type,
                         };
 
                         let data_len = data.len() / 4 * 4; // Truncate to multiple of 4 bytes

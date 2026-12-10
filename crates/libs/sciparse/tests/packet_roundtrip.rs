@@ -72,6 +72,10 @@ fn valid_packets_should_roundtrip_correctly() {
 
             prop_assert_eq!(rst.len(), 0);
 
+            let path_type = view.header().path_type();
+            prop_assert_eq!(view.header().path().path_type(), path_type);
+            prop_assert_eq!(packet.header().path.path_type(), path_type);
+
             assert_packet_eq(&packet, view)?;
 
             // Exercise every getter/setter on the view hierarchy to validate
