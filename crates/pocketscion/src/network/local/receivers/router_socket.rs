@@ -108,21 +108,15 @@ impl<D: Dispatcher> Clone for SharedRouterSocket<D> {
 
 impl<D: Dispatcher> Receiver for SharedRouterSocket<D> {
     fn receive_packet(&self, packet: &ScionRawPacketView) {
-        let classified_packet = match packet.try_classify() {
-            Ok(classified) => classified,
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to classify SCION packet");
-                return;
-            }
-        };
-
-        let dst_addr = match classified_packet
-            .dst_socket_addr()
+        // Skip the extension headers to find the port, so that packets with Hop-by-Hop or
+        // End-to-End options also reach the endhost.
+        let dst_addr = match packet
+            .upper_layer_dst_socket_addr()
             .and_then(|socket_addr| socket_addr.socket_addr())
         {
             Some(addr) => addr,
             None => {
-                tracing::warn!("Failed to extract source address from SCION packet");
+                tracing::warn!("Failed to extract destination address from SCION packet");
                 return;
             }
         };
