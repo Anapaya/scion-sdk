@@ -31,6 +31,7 @@ use sciparse::{
         view::View,
     },
     dataplane_path::view::ScionDpPathViewExt,
+    identifier::isd_asn::IsdAsn,
     packet::{
         model::{ScionScmpPacketRef, ScionUdpPacketRef},
         view::ScionRawPacketView,
@@ -735,6 +736,21 @@ impl<P: PathManager> UdpScionSocket<P> {
     pub fn snap_data_plane(&self) -> Option<net::SocketAddr> {
         self.socket.snap_data_plane()
     }
+
+    /// Returns the path that the socket uses now to send to `destination`, or `None` if it has no
+    /// path yet.
+    ///
+    /// The call does not wait. It can start a path lookup in the background.
+    pub fn active_path(&self, destination: IsdAsn) -> Option<ScionPath> {
+        self.pather
+            .try_cached_path(
+                self.socket.local_addr().isd_asn(),
+                destination,
+                SystemTime::now(),
+            )
+            .ok()
+            .flatten()
+    }
 }
 
 // Allow using `UdpScionSocket` as a `GenericScionUdpSocket` for compatibility with QUIC and HTTP/3
@@ -1168,6 +1184,15 @@ mod tests {
                 &buf[..len],
                 payload,
                 "buffer must contain the real payload after Ok return"
+            );
+        }
+
+        #[tokio::test]
+        async fn active_path_returns_the_path_of_the_path_manager() {
+            let (socket, _inject_tx, _pather) = build_socket();
+            assert_eq!(
+                socket.active_path(REMOTE_ISD_ASN),
+                Some(ScionPath::local(LOCAL_ISD_ASN).unwrap())
             );
         }
 
