@@ -38,7 +38,12 @@ runs:
 
         mkdir -p "${PROTOC_DIR}"
         curl -fsSL --retry 5 --retry-all-errors -o "${PROTOC_ZIP}" "${PROTOC_URL}"
-        unzip -q "${PROTOC_ZIP}" -d "${PROTOC_DIR}"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+            # Git Bash on the Windows runners has no unzip. The Windows tar.exe reads zip files.
+            /c/Windows/System32/tar.exe -xf "${PROTOC_ZIP}" -C "$(cygpath -w "${PROTOC_DIR}")"
+        else
+            unzip -q "${PROTOC_ZIP}" -d "${PROTOC_DIR}"
+        fi
         rm "${PROTOC_ZIP}"
     - name: Save protoc cache
       if: github.event_name == 'push'
