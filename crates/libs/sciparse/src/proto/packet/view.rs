@@ -764,6 +764,21 @@ mod tests {
     }
 
     #[test]
+    fn upper_layer_skips_a_hop_by_hop_header() {
+        let mut payload = extension_header(ProtocolNumber::Udp, 3);
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::Hbh, payload);
+
+        let (proto, l4) = view(&raw).upper_layer().unwrap();
+        assert_eq!(proto, ProtocolNumber::Udp);
+        assert_eq!(l4, udp_datagram().as_slice());
+        assert_eq!(
+            view(&raw).upper_layer_dst_socket_addr(),
+            Some("[1-ff00:0:111,10.0.0.2]:1235".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn upper_layer_skips_hop_by_hop_then_end_to_end_headers() {
         let mut payload = extension_header(ProtocolNumber::E2e, 0);
         payload.extend(extension_header(ProtocolNumber::Udp, 1));
@@ -787,6 +802,13 @@ mod tests {
         payload.extend(extension_header(ProtocolNumber::Udp, 0));
         payload.extend(udp_datagram());
         let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer(), None);
+
+        // Two Hop-by-Hop headers.
+        let mut payload = extension_header(ProtocolNumber::Hbh, 0);
+        payload.extend(extension_header(ProtocolNumber::Udp, 0));
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::Hbh, payload);
         assert_eq!(view(&raw).upper_layer(), None);
     }
 
