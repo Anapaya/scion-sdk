@@ -153,18 +153,13 @@ impl UdpUnderlaySocket {
                 "Packet for local dispatch dst was not an IP address".into(),
             ))?;
 
-        let classified = packet.try_classify().map_err(|e| {
+        // Skip the extension headers to find the port, so that packets with Hop-by-Hop or
+        // End-to-End options also reach the local endhost.
+        let dst_port = packet.upper_layer_dst_port().ok_or(
             crate::stack::ScionSocketSendError::InvalidPacket(
-                format!("Failed to classify packet for local dispatch: {e}").into(),
-            )
-        })?;
-
-        let dst_port =
-            classified
-                .dst_port()
-                .ok_or(crate::stack::ScionSocketSendError::InvalidPacket(
-                    "Coulldn't determine destination port in packet for local dispatch".into(),
-                ))?;
+                "Couldn't determine destination port in packet for local dispatch".into(),
+            ),
+        )?;
 
         Ok(net::SocketAddr::new(dst_addr, dst_port))
     }

@@ -23,17 +23,19 @@ use sciparse::{
     dataplane_path::view::ScionDpPathViewExt,
     identifier::isd_asn::IsdAsn,
     packet::{
-        classify::ClassifiedPacketView,
         model::{ScionRawPacket, ScionScmpPacket, ScionUdpPacket},
         view::ScionRawPacketView,
     },
-    payload::scmp::{
-        model::{
-            ScmpDestinationUnreachable, ScmpEchoReply, ScmpErrorMessage, ScmpMessage,
-            ScmpParameterProblem, ScmpTracerouteReply,
+    payload::{
+        ProtocolNumber,
+        scmp::{
+            model::{
+                ScmpDestinationUnreachable, ScmpEchoReply, ScmpErrorMessage, ScmpMessage,
+                ScmpParameterProblem, ScmpTracerouteReply,
+            },
+            types::{ScmpDestinationUnreachableCode, ScmpParameterProblemCode},
+            view::{ScmpMessageExt, ScmpMessageView, ScmpPayloadView},
         },
-        types::{ScmpDestinationUnreachableCode, ScmpParameterProblemCode},
-        view::{ScmpMessageExt, ScmpMessageView},
     },
 };
 use tracing::info_span;
@@ -413,16 +415,14 @@ fn maybe_create_scmp_reply(
     scmp: ScmpMessage,
     respond_to: &ScionRawPacketView,
 ) -> anyhow::Result<Option<ScionScmpPacket>> {
-    let classify = respond_to
-        .try_classify()
-        .context("can't classify SCION packet for SCMP response")?;
-
-    match classify {
-        ClassifiedPacketView::Scmp(scmp_view) if scmp_view.scmp().message().is_error() => {
-            // Don't reply to SCMP Error Messages
+    // Don't reply to SCMP Error Messages. Skip the extension headers, so that an SCMP error behind
+    // Hop-by-Hop or End-to-End options is recognized as well.
+    if let Some((ProtocolNumber::Scmp, l4)) = respond_to.upper_layer() {
+        let (scmp, _) = ScmpPayloadView::try_from_slice(l4)
+            .context("can't parse SCMP message for SCMP response")?;
+        if scmp.message().is_error() {
             return Ok(None);
         }
-        _ => {}
     }
 
     let packet_src = respond_to
@@ -449,4 +449,87 @@ fn maybe_create_scmp_reply(
         path,
         scmp,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use sciparse::{core::encode::WireEncode, dataplane_path::model::DpPath};
+
+    use super::*;
+
+    /// A UDP datagram from port 1234 to port 1235 with a 4-byte payload.
+    fn udp_datagram() -> Vec<u8> {
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&1234u16.to_be_bytes());
+        udp.extend_from_slice(&1235u16.to_be_bytes());
+        udp.extend_from_slice(&12u16.to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(b"data");
+        udp
+    }
+
+    /// Encodes a packet from 1-ff00:0:110,10.0.0.1 whose payload is `l4` with protocol `proto`
+    /// behind an 8-byte End-to-End Options header.
+    fn end_to_end_packet(proto: ProtocolNumber, l4: &[u8]) -> Vec<u8> {
+        let mut payload = vec![u8::from(proto), 1, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(l4);
+        ScionRawPacket::new(
+            "1-ff00:0:110,10.0.0.1".parse().unwrap(),
+            "1-ff00:0:111,10.0.0.2".parse().unwrap(),
+            DpPath::Empty,
+            ProtocolNumber::E2e,
+            payload,
+        )
+        .try_encode_to_vec()
+        .unwrap()
+    }
+
+    /// An SCMP DestinationUnreachable error, as a router would send it.
+    fn scmp_error() -> ScmpMessage {
+        ScmpDestinationUnreachable::new(
+            ScmpDestinationUnreachableCode::AddressUnreachable,
+            udp_datagram(),
+        )
+        .into()
+    }
+
+    fn create_reply(packet: &[u8]) -> Option<ScionScmpPacket> {
+        let router = ScionRouter::new(vec![], "10.0.0.9:30042".parse().unwrap());
+        let (view, _) = ScionRawPacketView::try_from_slice(packet).unwrap();
+        maybe_create_scmp_reply("1-ff00:0:111".parse().unwrap(), &router, scmp_error(), view)
+            .unwrap()
+    }
+
+    #[test]
+    fn no_scmp_reply_to_an_scmp_error_behind_an_end_to_end_header() {
+        let scmp = ScionScmpPacket::new(
+            "1-ff00:0:110,10.0.0.1".parse().unwrap(),
+            "1-ff00:0:111,10.0.0.2".parse().unwrap(),
+            DpPath::Empty,
+            scmp_error(),
+        )
+        .try_encode_to_vec()
+        .unwrap();
+        let (scmp_view, _) = ScionRawPacketView::try_from_slice(&scmp).unwrap();
+
+        // Without and with an End-to-End Options header.
+        assert!(create_reply(&scmp).is_none());
+        let packet = end_to_end_packet(ProtocolNumber::Scmp, scmp_view.payload());
+        assert!(create_reply(&packet).is_none());
+    }
+
+    #[test]
+    fn scmp_reply_to_a_udp_packet_behind_an_end_to_end_header() {
+        let packet = end_to_end_packet(ProtocolNumber::Udp, &udp_datagram());
+        let reply = create_reply(&packet).expect("expected an SCMP reply");
+        assert_eq!(
+            reply
+                .header
+                .address
+                .dst_host_addr
+                .scion_host_addr()
+                .unwrap(),
+            "10.0.0.1".parse::<std::net::IpAddr>().unwrap().into()
+        );
+    }
 }

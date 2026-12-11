@@ -176,16 +176,19 @@ impl ScmpMessage {
     /// Extracts a destination port from this SCMP message.
     ///
     /// - Informational messages: returns the identifier field.
-    /// - Error messages: parses the offending packet as UDP and returns its source port.
+    /// - Error messages: parses the offending packet as UDP, skipping its extension headers, and
+    ///   returns its source port.
     /// - Unknown error messages: returns `None`.
     #[inline]
     pub fn dst_port(&self) -> Option<u16> {
         let udp_src_port = |offending_packet: &[u8]| {
             let (inner, _) = ScionRawPacketView::try_from_slice(offending_packet).ok()?;
-            if inner.header().next_header() != ProtocolNumber::Udp {
+            // The quoted packet may carry Hop-by-Hop or End-to-End options between the SCION
+            // header and the UDP header.
+            let (ProtocolNumber::Udp, l4) = inner.upper_layer()? else {
                 return None;
-            }
-            let (udp, _) = UdpDatagramView::try_from_slice(inner.payload()).ok()?;
+            };
+            let (udp, _) = UdpDatagramView::try_from_slice(l4).ok()?;
             Some(udp.src_port())
         };
         match self {

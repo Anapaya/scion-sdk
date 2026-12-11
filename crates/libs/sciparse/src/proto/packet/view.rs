@@ -23,7 +23,10 @@ use crate::{
     address::{addr::ScionAddr, host_addr::WireHostAddrError, socket_addr::ScionSocketAddr},
     core::view::{View, ViewConversionError},
     header::{layout::ScionHeaderLayout, view::ScionHeaderView},
-    payload::{ProtocolNumber, scmp::view::ScmpPayloadView, udp::view::UdpDatagramView},
+    payload::{
+        ProtocolNumber, scmp::view::ScmpPayloadView, skip_extension_headers,
+        udp::view::UdpDatagramView,
+    },
 };
 
 // Marker types for different view variants.
@@ -171,6 +174,44 @@ impl ScionRawPacketView {
             self.1
                 .get_unchecked_mut(header_len..header_len + truncated_payload_len)
         }
+    }
+
+    /// Returns the upper-layer protocol of this packet and its bytes, after skipping the
+    /// Hop-by-Hop and End-to-End extension headers.
+    ///
+    /// Returns `None` if the extension headers are malformed. See [`skip_extension_headers`].
+    #[inline]
+    pub fn upper_layer(&self) -> Option<(ProtocolNumber, &[u8])> {
+        skip_extension_headers(self.header().next_header(), self.payload())
+    }
+
+    /// Returns the destination port of the UDP or SCMP message carried by this packet, after
+    /// skipping the extension headers.
+    ///
+    /// The port of an SCMP message is deduced as in [`ScmpPayloadView::dst_port`]. Returns `None`
+    /// for other upper-layer protocols, if the extension headers are malformed, or if the UDP or
+    /// SCMP message is too short.
+    #[inline]
+    pub fn upper_layer_dst_port(&self) -> Option<u16> {
+        match self.upper_layer()? {
+            (ProtocolNumber::Udp, l4) => {
+                Some(UdpDatagramView::try_from_slice(l4).ok()?.0.dst_port())
+            }
+            (ProtocolNumber::Scmp, l4) => ScmpPayloadView::try_from_slice(l4).ok()?.0.dst_port(),
+            _ => None,
+        }
+    }
+
+    /// Returns the destination socket address of this packet: the SCION destination address with
+    /// the port from [`upper_layer_dst_port`](Self::upper_layer_dst_port).
+    ///
+    /// Unlike [`try_classify`](Self::try_classify), this skips the extension headers, so it also
+    /// finds the port of a packet with Hop-by-Hop or End-to-End options.
+    #[inline]
+    pub fn upper_layer_dst_socket_addr(&self) -> Option<ScionSocketAddr> {
+        let port = self.upper_layer_dst_port()?;
+        let addr = self.dst_scion_addr().ok()?;
+        Some(ScionSocketAddr::new(addr.isd_asn(), addr.host(), port))
     }
 
     /// Classifies this packet by inspecting its `next_header` field.
@@ -645,5 +686,180 @@ impl From<Box<ScionScmpPacketView>> for Box<ScionRawPacketView> {
     #[inline]
     fn from(value: Box<ScionScmpPacketView>) -> Self {
         value.into_raw()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::encode::WireEncode,
+        dataplane_path::model::DpPath,
+        packet::model::{ScionRawPacket, ScionScmpPacket},
+        payload::scmp::{model::ScmpParameterProblem, types::ScmpParameterProblemCode},
+    };
+
+    const SRC_PORT: u16 = 1234;
+    const DST_PORT: u16 = 1235;
+
+    /// A UDP datagram from `SRC_PORT` to `DST_PORT` with a 4-byte payload.
+    fn udp_datagram() -> Vec<u8> {
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&SRC_PORT.to_be_bytes());
+        udp.extend_from_slice(&DST_PORT.to_be_bytes());
+        udp.extend_from_slice(&12u16.to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(b"data");
+        udp
+    }
+
+    /// An extension header with `next_header` and `ext_len`, so `(ext_len + 1) * 4` bytes long.
+    fn extension_header(next_header: ProtocolNumber, ext_len: u8) -> Vec<u8> {
+        let mut ext = vec![0u8; (usize::from(ext_len) + 1) * 4];
+        ext[0] = next_header.into();
+        ext[1] = ext_len;
+        ext
+    }
+
+    /// Encodes a SCION packet with `next_header` and `payload` to 1-ff00:0:111,10.0.0.2.
+    fn packet(next_header: ProtocolNumber, payload: Vec<u8>) -> Vec<u8> {
+        ScionRawPacket::new(
+            "1-ff00:0:110,10.0.0.1".parse().unwrap(),
+            "1-ff00:0:111,10.0.0.2".parse().unwrap(),
+            DpPath::Empty,
+            next_header,
+            payload,
+        )
+        .try_encode_to_vec()
+        .unwrap()
+    }
+
+    fn view(raw: &[u8]) -> &ScionRawPacketView {
+        ScionRawPacketView::try_from_slice(raw).unwrap().0
+    }
+
+    #[test]
+    fn upper_layer_without_extension_headers_is_the_payload() {
+        let raw = packet(ProtocolNumber::Udp, udp_datagram());
+
+        let (proto, l4) = view(&raw).upper_layer().unwrap();
+        assert_eq!(proto, ProtocolNumber::Udp);
+        assert_eq!(l4, udp_datagram().as_slice());
+        assert_eq!(view(&raw).upper_layer_dst_port(), Some(DST_PORT));
+    }
+
+    #[test]
+    fn upper_layer_skips_an_end_to_end_header() {
+        let mut payload = extension_header(ProtocolNumber::Udp, 3);
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::E2e, payload);
+
+        let (proto, l4) = view(&raw).upper_layer().unwrap();
+        assert_eq!(proto, ProtocolNumber::Udp);
+        assert_eq!(l4, udp_datagram().as_slice());
+        assert_eq!(
+            view(&raw).upper_layer_dst_socket_addr(),
+            Some("[1-ff00:0:111,10.0.0.2]:1235".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn upper_layer_skips_a_hop_by_hop_header() {
+        let mut payload = extension_header(ProtocolNumber::Udp, 3);
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::Hbh, payload);
+
+        let (proto, l4) = view(&raw).upper_layer().unwrap();
+        assert_eq!(proto, ProtocolNumber::Udp);
+        assert_eq!(l4, udp_datagram().as_slice());
+        assert_eq!(
+            view(&raw).upper_layer_dst_socket_addr(),
+            Some("[1-ff00:0:111,10.0.0.2]:1235".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn upper_layer_skips_hop_by_hop_then_end_to_end_headers() {
+        let mut payload = extension_header(ProtocolNumber::E2e, 0);
+        payload.extend(extension_header(ProtocolNumber::Udp, 1));
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::Hbh, payload);
+
+        assert_eq!(view(&raw).upper_layer_dst_port(), Some(DST_PORT));
+    }
+
+    #[test]
+    fn upper_layer_rejects_extension_headers_out_of_order() {
+        // Hop-by-Hop after End-to-End.
+        let mut payload = extension_header(ProtocolNumber::Hbh, 0);
+        payload.extend(extension_header(ProtocolNumber::Udp, 0));
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer(), None);
+
+        // Two End-to-End headers.
+        let mut payload = extension_header(ProtocolNumber::E2e, 0);
+        payload.extend(extension_header(ProtocolNumber::Udp, 0));
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer(), None);
+
+        // Two Hop-by-Hop headers.
+        let mut payload = extension_header(ProtocolNumber::Hbh, 0);
+        payload.extend(extension_header(ProtocolNumber::Udp, 0));
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::Hbh, payload);
+        assert_eq!(view(&raw).upper_layer(), None);
+    }
+
+    #[test]
+    fn upper_layer_rejects_a_truncated_extension_header() {
+        // ExtLen says 16 bytes, but there are only 8.
+        let mut payload = extension_header(ProtocolNumber::Udp, 1);
+        payload[1] = 3;
+        let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer(), None);
+
+        // Too short for NextHdr and ExtLen.
+        let raw = packet(ProtocolNumber::E2e, vec![]);
+        assert_eq!(view(&raw).upper_layer(), None);
+    }
+
+    #[test]
+    fn upper_layer_dst_port_is_none_for_other_protocols() {
+        let mut payload = extension_header(ProtocolNumber::Tcp, 0);
+        payload.extend(udp_datagram());
+        let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer_dst_port(), None);
+    }
+
+    /// An SCMP error quoting a packet with an End-to-End header is delivered to the port of the
+    /// quoted UDP datagram, both when the error itself has and has not an End-to-End header.
+    #[test]
+    fn scmp_error_quoting_an_end_to_end_packet_finds_the_port() {
+        let mut quoted_payload = extension_header(ProtocolNumber::Udp, 2);
+        quoted_payload.extend(udp_datagram());
+        let quoted = packet(ProtocolNumber::E2e, quoted_payload);
+
+        let scmp = ScionScmpPacket::new(
+            "1-ff00:0:111,10.0.0.9".parse().unwrap(),
+            "1-ff00:0:110,10.0.0.1".parse().unwrap(),
+            DpPath::Empty,
+            ScmpParameterProblem::new(ScmpParameterProblemCode::InvalidPath, 0, quoted).into(),
+        )
+        .try_encode_to_vec()
+        .unwrap();
+        assert_eq!(view(&scmp).upper_layer_dst_port(), Some(SRC_PORT));
+        assert_eq!(
+            view(&scmp).try_as_scmp().unwrap().scmp().dst_port(),
+            Some(SRC_PORT)
+        );
+
+        // The same SCMP message behind an End-to-End header.
+        let scmp_message = view(&scmp).payload().to_vec();
+        let mut payload = extension_header(ProtocolNumber::Scmp, 0);
+        payload.extend(scmp_message);
+        let raw = packet(ProtocolNumber::E2e, payload);
+        assert_eq!(view(&raw).upper_layer_dst_port(), Some(SRC_PORT));
     }
 }
